@@ -17,7 +17,7 @@ The project maven coordinates are:
 <dependency>
   <groupId>org.vibur</groupId>
   <artifactId>vibur-dbcp</artifactId>
-  <version>26.0</version>
+  <version>27.0</version>
 </dependency>   
 ```
 
