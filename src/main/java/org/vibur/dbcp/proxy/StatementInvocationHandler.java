@@ -54,8 +54,8 @@ class StatementInvocationHandler extends ChildObjectInvocationHandler<Connection
     private final List<Object[]> sqlQueryParams;
 
     StatementInvocationHandler(StatementHolder statement, StatementCache statementCache, Connection connProxy,
-                               ViburConfig config, ExceptionCollector exceptionCollector) {
-        super(statement.rawStatement(), connProxy, "getConnection", config, exceptionCollector);
+                               ViburConfig config, ParentConnection parentConnection) {
+        super(statement.rawStatement(), connProxy, "getConnection", config, parentConnection);
         this.statement = statement;
         this.statementCache = statementCache;
         this.config = config;
@@ -177,7 +177,7 @@ class StatementInvocationHandler extends ChildObjectInvocationHandler<Connection
 
     private ResultSet newProxiedResultSet(Statement proxy, Method method, Object[] args, String sqlQuery) throws SQLException {
         var rawResultSet = (ResultSet) targetInvoke(method, args);
-        return addResultSet(newProxyResultSet(rawResultSet, proxy, sqlQuery, sqlQueryParams, config, this));
+        return addResultSet(newProxyResultSet(rawResultSet, proxy, sqlQuery, sqlQueryParams, config, getParentConnection()));
     }
 
     private void addSqlQueryParams(Method method, Object[] args) {
@@ -215,6 +215,8 @@ class StatementInvocationHandler extends ChildObjectInvocationHandler<Connection
     }
 
     private Object doProcessExecute(Statement proxy, Method method, Object[] args) throws SQLException {
+        getParentConnection().onStatementExecution();
+
         // executeQuery result has to be proxied so that when getStatement() is called
         // on its result the return value to be the current JDBC Statement proxy.
         if (method.getName() == "executeQuery") { // *1

@@ -44,8 +44,8 @@ class ResultSetInvocationHandler extends ChildObjectInvocationHandler<Statement,
 
     ResultSetInvocationHandler(ResultSet rawResultSet, Statement statementProxy,
                                String sqlQuery, List<Object[]> sqlQueryParams,
-                               ViburConfig config, ExceptionCollector exceptionCollector) {
-        super(rawResultSet, statementProxy, "getStatement", config, exceptionCollector);
+                               ViburConfig config, ParentConnection parentConnection) {
+        super(rawResultSet, statementProxy, "getStatement", config, parentConnection);
         this.sqlQuery = sqlQuery;
         this.sqlQueryParams = sqlQueryParams;
         this.executionHooks = ((InvocationHooksAccessor) config.getInvocationHooks()).onResultSetRetrieval();
@@ -71,6 +71,10 @@ class ResultSetInvocationHandler extends ChildObjectInvocationHandler<Statement,
 
         if (methodName == "next") {
             return processNext(method, args);
+        }
+
+        if (methodName == "updateRow" || methodName == "insertRow" || methodName == "deleteRow") {
+            getParentConnection().onStatementExecution();
         }
 
         return super.restrictedInvoke(proxy, method, args);

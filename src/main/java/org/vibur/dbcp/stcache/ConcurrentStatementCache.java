@@ -58,20 +58,21 @@ public class ConcurrentStatementCache implements StatementCache {
         return Caffeine.newBuilder()
                 .initialCapacity(maxSize)
                 .maximumSize(maxSize)
-                .evictionListener(getEvictionListener())
+                .executor(Runnable::run)
+                .removalListener(getRemovalListener())
                 .build()
                 .asMap();
     }
 
     /**
-     * Creates and returns a new EvictionListener for Caffeine. It is worth noting that this
-     * EvictionListener is called in the context of the thread that has executed an insert (putIfAbsent)
-     * operation which has increased the Caffeine size above its maxSize - in which case Caffeine
-     * evicts its LRU entry.
+     * Creates and returns a new RemovalListener for Caffeine. With {@code executor(Runnable::run)},
+     * this listener is invoked synchronously on the thread that triggered eviction (after the cache's
+     * map bucket lock is released) when an insert ({@code putIfAbsent}) increases the cache size above
+     * its {@code maxSize}.
      *
-     * @return a new EvictionListener for Caffeine
+     * @return a new RemovalListener for Caffeine
      */
-    private static RemovalListener<StatementMethod, StatementHolder> getEvictionListener() {
+    private static RemovalListener<StatementMethod, StatementHolder> getRemovalListener() {
         return (statementMethod, statementHolder, cause) -> {
             if (statementHolder == null || !cause.wasEvicted()) {
                 return;

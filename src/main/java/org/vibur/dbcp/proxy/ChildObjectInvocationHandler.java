@@ -32,10 +32,11 @@ class ChildObjectInvocationHandler<P, T> extends AbstractInvocationHandler<T> {
     private final String getParentMethod;
 
     ChildObjectInvocationHandler(T targetChild, P parentProxy, String getParentMethod,
-                                 ViburConfig config, ExceptionCollector exceptionCollector) {
-        super(targetChild, config, exceptionCollector);
+                                 ViburConfig config, ParentConnection parentConnection) {
+        super(targetChild, config, parentConnection);
         assert parentProxy != null;
         assert getParentMethod != null;
+        assert parentConnection != null;
         this.parentProxy = parentProxy;
         this.getParentMethod = getParentMethod;
     }

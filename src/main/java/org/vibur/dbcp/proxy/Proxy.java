@@ -54,58 +54,58 @@ public final class Proxy {
     }
 
     static Statement newProxyStatement(StatementHolder rawStatement, Connection connProxy,
-                                       ViburConfig config, ExceptionCollector exceptionCollector) {
+                                       ViburConfig config, ParentConnection parentConnection) {
         if (rawStatement == null) {
             return null;
         }
 
         InvocationHandler handler = new StatementInvocationHandler(
-                rawStatement, null /* turns off the statement cache */, connProxy, config, exceptionCollector);
+                rawStatement, null /* turns off the statement cache */, connProxy, config, parentConnection);
         return (Statement) newProxyInstance(classLoader, statementClass, handler);
     }
 
     static PreparedStatement newProxyPreparedStatement(StatementHolder rawPStatement, Connection connProxy,
-                                                       ViburConfig config, ExceptionCollector exceptionCollector) {
+                                                       ViburConfig config, ParentConnection parentConnection) {
         if (rawPStatement == null) {
             return null;
         }
 
         InvocationHandler handler = new StatementInvocationHandler(
-                rawPStatement, config.getStatementCache(), connProxy, config, exceptionCollector);
+                rawPStatement, config.getStatementCache(), connProxy, config, parentConnection);
         return (PreparedStatement) newProxyInstance(classLoader, pStatementClass, handler);
     }
 
     static CallableStatement newProxyCallableStatement(StatementHolder rawCStatement, Connection connProxy,
-                                                       ViburConfig config, ExceptionCollector exceptionCollector) {
+                                                       ViburConfig config, ParentConnection parentConnection) {
         if (rawCStatement == null) {
             return null;
         }
 
         InvocationHandler handler = new StatementInvocationHandler(
-                rawCStatement, config.getStatementCache(), connProxy, config, exceptionCollector);
+                rawCStatement, config.getStatementCache(), connProxy, config, parentConnection);
         return (CallableStatement) newProxyInstance(classLoader, cStatementClass, handler);
     }
 
     static DatabaseMetaData newProxyDatabaseMetaData(DatabaseMetaData rawMetaData, Connection connProxy,
-                                                     ViburConfig config, ExceptionCollector exceptionCollector) {
+                                                     ViburConfig config, ParentConnection parentConnection) {
         if (rawMetaData == null) {
             return null;
         }
 
         InvocationHandler handler = new ChildObjectInvocationHandler<>(
-                rawMetaData, connProxy, "getConnection", config, exceptionCollector);
+                rawMetaData, connProxy, "getConnection", config, parentConnection);
         return (DatabaseMetaData) newProxyInstance(classLoader, metadataClass, handler);
     }
 
     static ResultSet newProxyResultSet(ResultSet rawResultSet, Statement statementProxy,
                                        String sqlQuery, List<Object[]> sqlQueryParams,
-                                       ViburConfig config, ExceptionCollector exceptionCollector) {
+                                       ViburConfig config, ParentConnection parentConnection) {
         if (rawResultSet == null) {
             return null;
         }
 
         InvocationHandler handler = new ResultSetInvocationHandler(
-                rawResultSet, statementProxy, sqlQuery, sqlQueryParams, config, exceptionCollector);
+                rawResultSet, statementProxy, sqlQuery, sqlQueryParams, config, parentConnection);
         return (ResultSet) newProxyInstance(classLoader, resultSetClass, handler);
     }
 }

@@ -336,6 +336,16 @@ public abstract class ViburConfig {
     private Pattern logLineRegex = null;
 
 
+    /** If set to {@code true}, will roll back any uncommitted transaction (logging at ERROR level) when a pooled
+     * connection is closed after SQL execution with auto-commit disabled and without a subsequent JDBC {@code commit()},
+     * {@code rollback()}, or {@code setAutoCommit(true)} call, and will restore the connection's auto-commit mode to
+     * {@link #defaultAutoCommit} (or {@code true} if {@code defaultAutoCommit} is {@code null}). Also performs a
+     * best-effort rollback before closing a physical connection that is being destroyed due to SQL exceptions.
+     *
+     * <p>Note that transaction boundaries executed directly as raw SQL statements (e.g., {@code COMMIT} or
+     * {@code ROLLBACK}) or invoked on an unwrapped raw {@code Connection} are not tracked by the connection proxy. */
+    private boolean rollbackAfterUse = true;
+
     /** If set to {@code true}, will reset the connection default values below, always after the
      * connection is restored (returned) to the pool after use. If the calling application never changes
      * these default values, resetting them is not needed. */
@@ -776,6 +786,14 @@ public abstract class ViburConfig {
 
     public void setLogLineRegex(Pattern logLineRegex) {
         this.logLineRegex = logLineRegex;
+    }
+
+    public boolean isRollbackAfterUse() {
+        return rollbackAfterUse;
+    }
+
+    public void setRollbackAfterUse(boolean rollbackAfterUse) {
+        this.rollbackAfterUse = rollbackAfterUse;
     }
 
     public boolean isResetDefaultsAfterUse() {

@@ -16,6 +16,8 @@
 
 package org.vibur.dbcp.proxy;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.vibur.dbcp.ViburConfig;
 import org.vibur.dbcp.ViburDBCPDataSource.ConnectionInvalidator;
 import org.vibur.dbcp.ViburDBCPException;
@@ -37,12 +39,15 @@ import static org.vibur.dbcp.proxy.Proxy.newProxyCallableStatement;
 import static org.vibur.dbcp.proxy.Proxy.newProxyDatabaseMetaData;
 import static org.vibur.dbcp.proxy.Proxy.newProxyPreparedStatement;
 import static org.vibur.dbcp.proxy.Proxy.newProxyStatement;
+import static org.vibur.dbcp.util.ViburUtils.getPoolName;
 
 /**
  * @author Simeon Malchev
  */
 class ConnectionInvocationHandler extends AbstractInvocationHandler<Connection>
-        implements ConnectionInvalidator, StatementCreator {
+        implements ParentConnection, ConnectionInvalidator, StatementCreator {
+
+    private static final Logger logger = LoggerFactory.getLogger(ConnectionInvocationHandler.class);
 
     private final ConnHolder connHolder;
     private final PoolOperations poolOperations;
@@ -50,14 +55,24 @@ class ConnectionInvocationHandler extends AbstractInvocationHandler<Connection>
     private final boolean poolEnableConnectionTracking;
 
     private final StatementCache statementCache;
+    private final ExceptionCollector exceptionCollector = new ExceptionCollector();
+
+    private final boolean rollbackAfterUse;
+    private final boolean expectedAutoCommit;
+
+    private volatile boolean transactionInProgress = false;
+    private volatile boolean autoCommit;
 
     ConnectionInvocationHandler(ConnHolder connHolder, PoolOperations poolOperations, ViburConfig config) {
-        super(connHolder.rawConnection(), config, null /* becomes a new ExceptionCollector */);
+        super(connHolder.rawConnection(), config);
         this.connHolder = connHolder;
         this.poolOperations = poolOperations;
         this.config = config;
         this.poolEnableConnectionTracking = config.isPoolEnableConnectionTracking();
         this.statementCache = config.getStatementCache();
+        this.rollbackAfterUse = config.isRollbackAfterUse();
+        this.expectedAutoCommit = !Boolean.FALSE.equals(config.getDefaultAutoCommit());
+        this.autoCommit = this.expectedAutoCommit;
     }
 
     @Override
@@ -107,7 +122,19 @@ class ConnectionInvocationHandler extends AbstractInvocationHandler<Connection>
             return newProxyDatabaseMetaData(rawDatabaseMetaData, proxy, config, this);
         }
 
-        return super.restrictedInvoke(proxy, method, args);
+        var result = super.restrictedInvoke(proxy, method, args);
+        if (rollbackAfterUse) {
+            if (methodName == "setAutoCommit") {
+                autoCommit = (Boolean) args[0];
+                if (autoCommit) {
+                    transactionInProgress = false;
+                }
+            }
+            else if (methodName == "commit" || (methodName == "rollback" && (args == null || args.length == 0))) {
+                transactionInProgress = false;
+            }
+        }
+        return result;
     }
 
     /**
@@ -133,9 +160,27 @@ class ConnectionInvocationHandler extends AbstractInvocationHandler<Connection>
     }
 
     private Object processClose() {
-        if (close()) {
-            poolOperations.restore(connHolder, true, getExceptions());
+        if (!close()) {
+            return null;
         }
+
+        var valid = exceptionCollector.getExceptions().length == 0;
+        var rawConnection = getTarget();
+        try {
+            if (transactionInProgress) {
+                logger.error("Pool {}, connection {} returned after SQL execution with auto-commit disabled and without a subsequent JDBC commit() or rollback(); rolling back.",
+                        getPoolName(config), rawConnection);
+                rawConnection.rollback();
+            }
+            if (valid && autoCommit != expectedAutoCommit) {
+                rawConnection.setAutoCommit(expectedAutoCommit);
+            }
+        } catch (SQLException e) {
+            logger.debug("Pool {}, couldn't reset transaction state on rawConnection {}", getPoolName(config), rawConnection, e);
+            addException(e);
+            valid = false;
+        }
+        poolOperations.restore(connHolder, valid, exceptionCollector.getExceptions());
         return null;
     }
 
@@ -146,7 +191,21 @@ class ConnectionInvocationHandler extends AbstractInvocationHandler<Connection>
         try {
             return targetInvoke(method, args);
         } finally {
-            poolOperations.restore(connHolder, false, getExceptions());
+            poolOperations.restore(connHolder, false, exceptionCollector.getExceptions());
+        }
+    }
+
+    //////// The ParentConnection implementation: ////////
+
+    @Override
+    public void addException(SQLException exception) {
+        exceptionCollector.addException(exception);
+    }
+
+    @Override
+    public void onStatementExecution() {
+        if (rollbackAfterUse && !autoCommit) {
+            transactionInProgress = true;
         }
     }
 
@@ -166,7 +225,7 @@ class ConnectionInvocationHandler extends AbstractInvocationHandler<Connection>
     @Override
     public void invalidate() {
         if (close()) {
-            poolOperations.restore(connHolder, false, getExceptions());
+            poolOperations.restore(connHolder, false, exceptionCollector.getExceptions());
         }
     }
 }

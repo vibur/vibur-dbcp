@@ -37,7 +37,7 @@ import static org.vibur.dbcp.util.ViburUtils.getPoolName;
  * @author Simeon Malchev
  * @param <T> the type of the object that we are dynamically proxying
 */
-abstract class AbstractInvocationHandler<T> extends ExceptionCollector implements InvocationHandler {
+abstract class AbstractInvocationHandler<T> implements InvocationHandler {
 
     private static final Logger logger = LoggerFactory.getLogger(AbstractInvocationHandler.class);
 
@@ -50,18 +50,22 @@ abstract class AbstractInvocationHandler<T> extends ExceptionCollector implement
     private final ViburConfig config;
     private final Hook.MethodInvocation[] onMethodInvocation;
 
-    private final ExceptionCollector exceptionCollector;
+    private final ParentConnection parentConnection;
 
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
-    AbstractInvocationHandler(T target, ViburConfig config, ExceptionCollector exceptionCollector) {
+    AbstractInvocationHandler(T target, ViburConfig config) {
+        this(target, config, null);
+    }
+
+    AbstractInvocationHandler(T target, ViburConfig config, ParentConnection parentConnection) {
         assert target != null;
         assert config != null;
+        assert parentConnection != null || this instanceof ParentConnection;
         this.target = target;
         this.config = config;
         this.onMethodInvocation = ((InvocationHooksAccessor) config.getInvocationHooks()).onMethodInvocation();
-        // not every AbstractInvocationHandler (this) is an ExceptionCollector
-        this.exceptionCollector = exceptionCollector == null ? this : exceptionCollector;
+        this.parentConnection = parentConnection != null ? parentConnection : (ParentConnection) this;
     }
 
     @Override
@@ -170,7 +174,7 @@ abstract class AbstractInvocationHandler<T> extends ExceptionCollector implement
 
         if (cause instanceof SQLException) {
             var sqlException = (SQLException) cause;
-            exceptionCollector.addException(sqlException);
+            parentConnection.addException(sqlException);
             return sqlException;
         }
 
@@ -203,6 +207,10 @@ abstract class AbstractInvocationHandler<T> extends ExceptionCollector implement
 
     final T getTarget() {
         return target;
+    }
+
+    final ParentConnection getParentConnection() {
+        return parentConnection;
     }
 
     private T unwrap(Class<T> iface) throws SQLException {

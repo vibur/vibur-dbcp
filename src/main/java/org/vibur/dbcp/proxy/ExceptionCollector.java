@@ -29,7 +29,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  *
  * @author Simeon Malchev
  */
-abstract class ExceptionCollector {
+final class ExceptionCollector {
 
     private static final SQLException[] NO_EXCEPTIONS = {};
 
@@ -41,7 +41,7 @@ abstract class ExceptionCollector {
      *
      * @param exception the exception thrown
      */
-    final void addException(SQLException exception) {
+    void addException(SQLException exception) {
         if (!(exception instanceof SQLTimeoutException) && !(exception instanceof SQLTransactionRollbackException)) {
             getOrInit().offer(exception); // SQLExceptions from the above two subtypes are not stored
         }
@@ -65,7 +65,7 @@ abstract class ExceptionCollector {
      * called when a pooled Connection is closed, in order to determine whether the underlying (raw)
      * JDBC Connection also needs to be closed.
      */
-    final SQLException[] getExceptions() {
+    SQLException[] getExceptions() {
         var ex = exceptions;
         if (ex == null) {
             return NO_EXCEPTIONS;

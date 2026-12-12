@@ -1,5 +1,19 @@
-Version 26.0 (09/01/2025) - RECOMMENDED
+Version 27.0 (12/12/2026) - RECOMMENDED
 =======================================
+* Fixed https://github.com/vibur/vibur-dbcp/issues/16 - closing a pooled connection could leave a transaction
+  open for the next borrower or commit it when restoring auto-commit.
+* Added the rollbackAfterUse configuration option, enabled by default. Vibur tracks statement execution and writes
+  through updatable ResultSets while auto-commit is disabled. If the application closes the connection without a
+  subsequent JDBC commit(), full rollback(), or setAutoCommit(true), Vibur logs at ERROR level and rolls back.
+  Transaction boundaries issued as SQL or through an unwrapped connection bypass this tracking.
+  With rollbackAfterUse enabled, Vibur also restores auto-commit to defaultAutoCommit (true if unset) on return,
+  even after a successful commit() and when resetDefaultsAfterUse is false.
+  Note that according to https://docs.oracle.com/en/java/javase/25/docs/api/java.sql/java/sql/Connection.html#close()
+  It is strongly recommended that an application explicitly commits or rolls back an active transaction prior to calling
+  the close method. If the close method is called and there is an active transaction, the results are implementation-defined.
+
+Version 26.0 (09/01/2025)
+=========================
 * Migrated the source code base to Java 10.
 * Migrated from ConcurrentLinkedHashMap to Caffeine for statement caching.
 * Implemented statistics for the executed in the pool queries, similar to Java Streams statistics.
