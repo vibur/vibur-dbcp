@@ -491,6 +491,10 @@ public class ViburDBCPDataSource extends ViburConfig implements ViburDataSource 
 
     @Override
     public void severConnection(Connection connection) throws SQLException {
+        if (connection instanceof ConnectionInvalidator) {
+            ((ConnectionInvalidator) connection).invalidate();
+            return;
+        }
         if (Proxy.isProxyClass(connection.getClass())) {
             var ih = Proxy.getInvocationHandler(connection);
             if (ih instanceof ConnectionInvalidator) {

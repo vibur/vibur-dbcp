@@ -8,7 +8,7 @@
         </layout>
     </appender>
 
-    <logger name="org.vibur.dbcp.proxy.AbstractInvocationHandler" additivity="false">
+    <logger name="org.vibur.dbcp.proxy.AbstractProxyLogic" additivity="false">
         <level value="debug"/> <!-- set to trace to see all JDBC interfaces methods intercepted calls -->
         <appender-ref ref="stdout"/>
     </logger>

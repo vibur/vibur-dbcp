@@ -55,7 +55,7 @@ import static org.mockito.Mockito.verify;
 @SuppressWarnings("resource")
 public class TransactionRollbackTest extends AbstractDataSourceTest {
 
-    private static final String HANDLER_LOGGER_NAME = "org.vibur.dbcp.proxy.ConnectionInvocationHandler";
+    private static final String HANDLER_LOGGER_NAME = "org.vibur.dbcp.proxy.ConnectionProxyLogic";
 
     private final List<LoggingEvent> errorEvents = new ArrayList<>();
     private AppenderSkeleton errorAppender;
