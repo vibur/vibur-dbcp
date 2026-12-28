@@ -46,6 +46,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 
@@ -89,13 +90,9 @@ final class JdbcBytecodeDispatch {
 
     /** Indexed {@link Method} lookup tables per generated proxy type ({@code TABLE_*}), used lazily on cold paths. */
     private static final Method[][] METHOD_TABLES = new Method[6][];
-    /** Cached {@code Statement.execute*} methods and spreader {@link MethodHandle}s of signature {@code (Statement, Object[])Object}. */
-    private static final Method[][] EXEC_METHODS = new Method[6][];
-    private static final MethodHandle[][] EXEC_HANDLES = new MethodHandle[6][];
-
-    /** Cached {@code Connection.prepareStatement} and {@code prepareCall} methods and spreader handles for cache misses. */
-    private static final Method[] CONN_PREPARE_METHODS;
-    private static final MethodHandle[] CONN_PREPARE_HANDLES;
+    /** Cached methods and spreader {@link MethodHandle}s for {@code Connection.prepare*} and {@code Statement.execute*}. */
+    private static final Method[][] SPREADER_METHODS = new Method[6][];
+    private static final MethodHandle[][] SPREADER_HANDLES = new MethodHandle[6][];
 
     private static final ClassDesc CD_BYTECODE_DISPATCH = cd(JdbcBytecodeDispatch.class);
     private static final ClassDesc CD_ABSTRACT_LOGIC = cd(AbstractProxyLogic.class);
@@ -103,75 +100,48 @@ final class JdbcBytecodeDispatch {
     private static final ClassDesc CD_CONN_LOGIC = cd(ConnectionProxyLogic.class);
     private static final ClassDesc CD_STMT_LOGIC = cd(StatementProxyLogic.class);
     private static final ClassDesc CD_RS_LOGIC = cd(ResultSetProxyLogic.class);
-
-    private static final ClassDesc CD_METHOD = cd(Method.class);
     private static final ClassDesc CD_CONNECTION = cd(Connection.class);
     private static final ClassDesc CD_STATEMENT = cd(Statement.class);
-    private static final ClassDesc CD_PREPARED_STATEMENT = cd(PreparedStatement.class);
-    private static final ClassDesc CD_CALLABLE_STATEMENT = cd(CallableStatement.class);
-    private static final ClassDesc CD_DATABASE_METADATA = cd(DatabaseMetaData.class);
-    private static final ClassDesc CD_RESULT_SET = cd(ResultSet.class);
     private static final ClassDesc CD_STATEMENT_CACHE = cd(StatementCache.class);
-    private static final ClassDesc CD_SQL_EXCEPTION = cd(SQLException.class);
-    private static final ClassDesc CD_EXECUTOR = cd(Executor.class);
-    private static final ClassDesc CD_OBJECT_ARRAY = ConstantDescs.CD_Object.arrayType();
 
     private static final MethodTypeDesc MTD_VOID = ConstantDescs.MTD_void;
-    private static final MethodTypeDesc MTD_BOOLEAN = MethodTypeDesc.of(ConstantDescs.CD_boolean);
-    private static final MethodTypeDesc MTD_INT_VOID = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int);
-    private static final MethodTypeDesc MTD_BOOL_VOID = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_boolean);
-    private static final MethodTypeDesc MTD_INT_BOOLEAN = MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_int);
-    private static final MethodTypeDesc MTD_OBJ = MethodTypeDesc.of(ConstantDescs.CD_Object);
-    private static final MethodTypeDesc MTD_UNWRAP = MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Class);
-    private static final MethodTypeDesc MTD_IS_WRAPPER = MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Class);
-    private static final MethodTypeDesc MTD_STRING_VOID = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String);
-    private static final MethodTypeDesc MTD_OBJ_ARRAY_VOID = MethodTypeDesc.of(ConstantDescs.CD_void, CD_OBJECT_ARRAY);
+    private static final MethodTypeDesc MTD_BOOLEAN = mtd(boolean.class);
+    private static final MethodTypeDesc MTD_OBJ_ARRAY_VOID = mtd(void.class, Object[].class);
+    private static final MethodTypeDesc MTD_WRAP_STMT = mtd(Statement.class, Connection.class, Statement.class);
+    private static final MethodTypeDesc MTD_WRAP_PSTMT = mtd(PreparedStatement.class, Connection.class, PreparedStatement.class, String.class);
+    private static final MethodTypeDesc MTD_WRAP_CSTMT = mtd(CallableStatement.class, Connection.class, CallableStatement.class, String.class);
+    private static final MethodTypeDesc MTD_WRAP_META = mtd(DatabaseMetaData.class, Connection.class, DatabaseMetaData.class);
+    private static final MethodTypeDesc MTD_WRAP_RS = mtd(ResultSet.class, Statement.class, ResultSet.class);
 
-    private static final MethodTypeDesc MTD_NEW_STATEMENT = MethodTypeDesc.of(
-            CD_PREPARED_STATEMENT, CD_METHOD, CD_OBJECT_ARRAY);
-    private static final MethodTypeDesc MTD_DISPATCH_NEW_STATEMENT = MethodTypeDesc.of(
-            CD_PREPARED_STATEMENT, CD_CONN_LOGIC, CD_METHOD, CD_OBJECT_ARRAY);
-    private static final MethodTypeDesc MTD_INVOKE_EXEC_TARGET = MethodTypeDesc.of(
-            ConstantDescs.CD_Object, CD_METHOD, CD_OBJECT_ARRAY);
-    private static final MethodTypeDesc MTD_DISPATCH_INVOKE_EXEC_TARGET = MethodTypeDesc.of(
-            ConstantDescs.CD_Object, CD_STMT_LOGIC, ConstantDescs.CD_int, CD_METHOD, CD_OBJECT_ARRAY);
-    private static final MethodTypeDesc MTD_DISPATCH_TRACE = MethodTypeDesc.of(
-            ConstantDescs.CD_void, CD_ABSTRACT_LOGIC, ConstantDescs.CD_int, ConstantDescs.CD_int, CD_OBJECT_ARRAY);
-    private static final MethodTypeDesc MTD_DISPATCH_SLOW_ENTRY = MethodTypeDesc.of(
-            ConstantDescs.CD_boolean, CD_ABSTRACT_LOGIC, ConstantDescs.CD_int, ConstantDescs.CD_int, CD_OBJECT_ARRAY);
-    private static final MethodTypeDesc MTD_DISPATCH_ABORT = MethodTypeDesc.of(
-            ConstantDescs.CD_void, CD_CONN_LOGIC, ConstantDescs.CD_int, CD_EXECUTOR);
-    private static final MethodTypeDesc MTD_DISPATCH_CACHED_PSTMT = MethodTypeDesc.of(
-            CD_PREPARED_STATEMENT, CD_CONN_LOGIC, ConstantDescs.CD_int, CD_OBJECT_ARRAY);
-    private static final MethodTypeDesc MTD_DISPATCH_CACHED_CSTMT = MethodTypeDesc.of(
-            CD_CALLABLE_STATEMENT, CD_CONN_LOGIC, ConstantDescs.CD_int, CD_OBJECT_ARRAY);
-    private static final MethodTypeDesc MTD_DISPATCH_EXEC_WITH_HOOKS = MethodTypeDesc.of(
-            ConstantDescs.CD_Object, CD_STMT_LOGIC, ConstantDescs.CD_int, ConstantDescs.CD_int, CD_OBJECT_ARRAY);
-    private static final MethodTypeDesc MTD_DISPATCH_HANDLE_EX = MethodTypeDesc.of(
-            CD_SQL_EXCEPTION, CD_ABSTRACT_LOGIC, ConstantDescs.CD_int, ConstantDescs.CD_int,
-            CD_OBJECT_ARRAY, ConstantDescs.CD_Throwable);
-    private static final MethodTypeDesc MTD_DISPATCH_HANDLE_DIRECT_EXEC_EX = MethodTypeDesc.of(
-            CD_SQL_EXCEPTION, CD_STMT_LOGIC, ConstantDescs.CD_int, ConstantDescs.CD_int,
-            CD_OBJECT_ARRAY, ConstantDescs.CD_Throwable);
-    private static final MethodTypeDesc MTD_DISPATCH_CHECK_REF_ARG = MethodTypeDesc.of(
-            ConstantDescs.CD_Object, ConstantDescs.CD_Class, ConstantDescs.CD_Object);
-    private static final MethodTypeDesc MTD_UNBOX_BOOLEAN = MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object);
-    private static final MethodTypeDesc MTD_UNBOX_BYTE = MethodTypeDesc.of(ConstantDescs.CD_byte, ConstantDescs.CD_Object);
-    private static final MethodTypeDesc MTD_UNBOX_SHORT = MethodTypeDesc.of(ConstantDescs.CD_short, ConstantDescs.CD_Object);
-    private static final MethodTypeDesc MTD_UNBOX_CHAR = MethodTypeDesc.of(ConstantDescs.CD_char, ConstantDescs.CD_Object);
-    private static final MethodTypeDesc MTD_UNBOX_INT = MethodTypeDesc.of(ConstantDescs.CD_int, ConstantDescs.CD_Object);
-    private static final MethodTypeDesc MTD_UNBOX_LONG = MethodTypeDesc.of(ConstantDescs.CD_long, ConstantDescs.CD_Object);
-    private static final MethodTypeDesc MTD_UNBOX_FLOAT = MethodTypeDesc.of(ConstantDescs.CD_float, ConstantDescs.CD_Object);
-    private static final MethodTypeDesc MTD_UNBOX_DOUBLE = MethodTypeDesc.of(ConstantDescs.CD_double, ConstantDescs.CD_Object);
+    private static final MethodTypeDesc MTD_DISPATCH_TRACE = mtd(void.class, AbstractProxyLogic.class, int.class, int.class, Object[].class);
+    private static final MethodTypeDesc MTD_DISPATCH_SLOW_ENTRY = mtd(boolean.class, AbstractProxyLogic.class, int.class, int.class, Object[].class);
+    private static final MethodTypeDesc MTD_DISPATCH_CACHED_PSTMT = mtd(PreparedStatement.class, ConnectionProxyLogic.class, int.class, Object[].class);
+    private static final MethodTypeDesc MTD_DISPATCH_CACHED_CSTMT = mtd(CallableStatement.class, ConnectionProxyLogic.class, int.class, Object[].class);
+    private static final MethodTypeDesc MTD_DISPATCH_EXEC_WITH_HOOKS = mtd(Object.class, StatementProxyLogic.class, int.class, int.class, Object[].class);
+    private static final MethodTypeDesc MTD_DISPATCH_HANDLE_EX = mtd(SQLException.class, AbstractProxyLogic.class, int.class, int.class, Object[].class, Throwable.class);
+    private static final MethodTypeDesc MTD_DISPATCH_HANDLE_DIRECT_EXEC_EX = mtd(SQLException.class, StatementProxyLogic.class, int.class, int.class, Object[].class, Throwable.class);
+    private static final MethodTypeDesc MTD_DISPATCH_CHECK_REF_ARG = mtd(Object.class, Class.class, Object.class);
 
-    private static final MethodTypeDesc MTD_WRAP_STMT = MethodTypeDesc.of(CD_STATEMENT, CD_CONNECTION, CD_STATEMENT);
-    private static final MethodTypeDesc MTD_WRAP_PSTMT = MethodTypeDesc.of(
-            CD_PREPARED_STATEMENT, CD_CONNECTION, CD_PREPARED_STATEMENT, ConstantDescs.CD_String);
-    private static final MethodTypeDesc MTD_WRAP_CSTMT = MethodTypeDesc.of(
-            CD_CALLABLE_STATEMENT, CD_CONNECTION, CD_CALLABLE_STATEMENT, ConstantDescs.CD_String);
-    private static final MethodTypeDesc MTD_WRAP_META = MethodTypeDesc.of(
-            CD_DATABASE_METADATA, CD_CONNECTION, CD_DATABASE_METADATA);
-    private static final MethodTypeDesc MTD_WRAP_RS = MethodTypeDesc.of(CD_RESULT_SET, CD_STATEMENT, CD_RESULT_SET);
+    private record PrimSpec(TypeKind kind, ClassDesc boxDesc, MethodTypeDesc boxMtd,
+                            String unboxMethod, MethodTypeDesc unboxMtd,
+                            String widenHelper, MethodTypeDesc widenMtd) {
+        PrimSpec(Class<?> primClass, ClassDesc primDesc, ClassDesc boxDesc, String unboxMethod, String widenHelper) {
+            this(TypeKind.from(primClass), boxDesc, MethodTypeDesc.of(boxDesc, primDesc),
+                    unboxMethod, MethodTypeDesc.of(primDesc),
+                    widenHelper, MethodTypeDesc.of(primDesc, ConstantDescs.CD_Object));
+        }
+    }
+
+    private static final Map<Class<?>, PrimSpec> PRIM_SPECS = Map.of(
+            boolean.class, new PrimSpec(boolean.class, ConstantDescs.CD_boolean, ConstantDescs.CD_Boolean, "booleanValue", "unboxBoolean"),
+            byte.class, new PrimSpec(byte.class, ConstantDescs.CD_byte, ConstantDescs.CD_Byte, "byteValue", "unboxByte"),
+            short.class, new PrimSpec(short.class, ConstantDescs.CD_short, ConstantDescs.CD_Short, "shortValue", "unboxShort"),
+            char.class, new PrimSpec(char.class, ConstantDescs.CD_char, ConstantDescs.CD_Character, "charValue", "unboxChar"),
+            int.class, new PrimSpec(int.class, ConstantDescs.CD_int, ConstantDescs.CD_Integer, "intValue", "unboxInt"),
+            long.class, new PrimSpec(long.class, ConstantDescs.CD_long, ConstantDescs.CD_Long, "longValue", "unboxLong"),
+            float.class, new PrimSpec(float.class, ConstantDescs.CD_float, ConstantDescs.CD_Float, "floatValue", "unboxFloat"),
+            double.class, new PrimSpec(double.class, ConstantDescs.CD_double, ConstantDescs.CD_Double, "doubleValue", "unboxDouble")
+    );
 
     /** Strongly-typed constructor {@link MethodHandle}s invoked via {@code invokeExact} by {@link Proxy}. */
     static final MethodHandle NEW_CONNECTION;
@@ -183,73 +153,17 @@ final class JdbcBytecodeDispatch {
 
     static {
         try {
-            NEW_CONNECTION = generateProxy(
-                    TABLE_CONNECTION,
-                    "org/vibur/dbcp/proxy/ConnectionBytecodeProxy",
-                    ConnectionProxyLogic.class,
-                    Connection.class,
-                    new Class<?>[]{Connection.class},
-                    null, null,
+            NEW_CONNECTION = generateProxy(TABLE_CONNECTION, ConnectionProxyLogic.class, Connection.class,
                     ConnHolder.class, PoolOperations.class, ViburConfig.class);
-
-            // Reuse the exact Method instances from METHOD_TABLES[TABLE_CONNECTION] so == hits on cache misses:
-            var prepMethods = new ArrayList<Method>();
-            var prepHandles = new ArrayList<MethodHandle>();
-            for (var m : METHOD_TABLES[TABLE_CONNECTION]) {
-                var n = m.getName(); // Method names are interned Strings
-                if (n == "prepareStatement" || n == "prepareCall") {
-                    prepMethods.add(m);
-                    prepHandles.add(LOOKUP.unreflect(m)
-                            .asSpreader(Object[].class, m.getParameterCount())
-                            .asType(MethodType.methodType(PreparedStatement.class, Connection.class, Object[].class)));
-                }
-            }
-            CONN_PREPARE_METHODS = prepMethods.toArray(Method[]::new);
-            CONN_PREPARE_HANDLES = prepHandles.toArray(MethodHandle[]::new);
-
-            NEW_STATEMENT = generateProxy(
-                    TABLE_STATEMENT,
-                    "org/vibur/dbcp/proxy/StatementBytecodeProxy",
-                    StatementProxyLogic.class,
-                    Statement.class,
-                    new Class<?>[]{Statement.class},
-                    "getConnection", CD_CONNECTION,
+            NEW_STATEMENT = generateProxy(TABLE_STATEMENT, StatementProxyLogic.class, Statement.class,
                     StatementHolder.class, StatementCache.class, Connection.class, ViburConfig.class, ParentConnection.class);
-
-            NEW_PREPARED_STATEMENT = generateProxy(
-                    TABLE_PREPARED_STATEMENT,
-                    "org/vibur/dbcp/proxy/PreparedStatementBytecodeProxy",
-                    StatementProxyLogic.class,
-                    PreparedStatement.class,
-                    new Class<?>[]{PreparedStatement.class},
-                    "getConnection", CD_CONNECTION,
+            NEW_PREPARED_STATEMENT = generateProxy(TABLE_PREPARED_STATEMENT, StatementProxyLogic.class, PreparedStatement.class,
                     StatementHolder.class, StatementCache.class, Connection.class, ViburConfig.class, ParentConnection.class);
-
-            NEW_CALLABLE_STATEMENT = generateProxy(
-                    TABLE_CALLABLE_STATEMENT,
-                    "org/vibur/dbcp/proxy/CallableStatementBytecodeProxy",
-                    StatementProxyLogic.class,
-                    CallableStatement.class,
-                    new Class<?>[]{CallableStatement.class},
-                    "getConnection", CD_CONNECTION,
+            NEW_CALLABLE_STATEMENT = generateProxy(TABLE_CALLABLE_STATEMENT, StatementProxyLogic.class, CallableStatement.class,
                     StatementHolder.class, StatementCache.class, Connection.class, ViburConfig.class, ParentConnection.class);
-
-            NEW_DATABASE_METADATA = generateProxy(
-                    TABLE_DATABASE_METADATA,
-                    "org/vibur/dbcp/proxy/DatabaseMetaDataBytecodeProxy",
-                    ChildObjectProxyLogic.class,
-                    DatabaseMetaData.class,
-                    new Class<?>[]{DatabaseMetaData.class},
-                    "getConnection", CD_CONNECTION,
+            NEW_DATABASE_METADATA = generateProxy(TABLE_DATABASE_METADATA, ChildObjectProxyLogic.class, DatabaseMetaData.class,
                     Object.class, Object.class, ViburConfig.class, ParentConnection.class);
-
-            NEW_RESULT_SET = generateProxy(
-                    TABLE_RESULT_SET,
-                    "org/vibur/dbcp/proxy/ResultSetBytecodeProxy",
-                    ResultSetProxyLogic.class,
-                    ResultSet.class,
-                    new Class<?>[]{ResultSet.class},
-                    "getStatement", CD_STATEMENT,
+            NEW_RESULT_SET = generateProxy(TABLE_RESULT_SET, ResultSetProxyLogic.class, ResultSet.class,
                     ResultSet.class, Statement.class, String.class, List.class, ViburConfig.class, ParentConnection.class);
         } catch (Throwable t) {
             throw new ExceptionInInitializerError(t);
@@ -260,19 +174,14 @@ final class JdbcBytecodeDispatch {
 
     //////// Runtime cold-path & hook bridges between generated bytecode and *ProxyLogic: ////////
 
-    /**
-     * Logs a {@code TRACE} entry for an unrestricted proxy method call by resolving its cached {@link Method}
-     * from {@link #METHOD_TABLES} and delegating to {@link AbstractProxyLogic#traceCall(Method, Object[])}.
-     */
+    /** Logs a {@code TRACE} entry for an unrestricted proxy method call. */
     static void traceUnrestricted(AbstractProxyLogic<?> logic, int tableId, int methodIdx, Object[] args) {
         logic.traceCall(METHOD_TABLES[tableId][methodIdx], args);
     }
 
     /**
      * Executes the slow restricted entry path when {@code TRACE} logging or {@code MethodInvocation} hooks
-     * are active, resolving the cached {@link Method} from {@link #METHOD_TABLES}.
-     *
-     * @return {@code true} if {@code MethodInvocation} hooks executed (so boxed arguments may have been mutated)
+     * are active, returning {@code true} when {@code MethodInvocation} hooks ran (so {@code args} may be mutated).
      */
     static boolean slowRestrictedEntry(AbstractProxyLogic<?> logic, int tableId, int methodIdx, Object[] args)
             throws SQLException {
@@ -283,11 +192,7 @@ final class JdbcBytecodeDispatch {
         return logic.restrictedEntry(logic, method, args);
     }
 
-    /**
-     * Bridges {@code ConnectionBytecodeProxy#abort(Executor)} to
-     * {@link ConnectionProxyLogic#processAbort(Executor, Method, Object[])}, resolving {@link Method} and boxing
-     * {@code executor} only when {@code DEBUG} logging is enabled.
-     */
+    /** Bridges {@code ConnectionBytecodeProxy#abort(Executor)} to {@link ConnectionProxyLogic#processAbort}. */
     static void processAbort(ConnectionProxyLogic connLogic, int methodIdx, Executor executor) throws SQLException {
         var debug = connLogic.isDebugEnabled();
         connLogic.processAbort(executor,
@@ -295,19 +200,13 @@ final class JdbcBytecodeDispatch {
                 debug ? new Object[]{executor} : null);
     }
 
-    /**
-     * Bridges {@code ConnectionBytecodeProxy} cached {@code prepareStatement} calls to
-     * {@link ConnectionProxyLogic#prepareCachedStatement(Connection, Method, Object[])}.
-     */
+    /** Bridges {@code ConnectionBytecodeProxy} cached {@code prepareStatement} calls to {@link ConnectionProxyLogic}. */
     static PreparedStatement prepareCachedStatement(ConnectionProxyLogic connLogic, int methodIdx, Object[] args)
             throws SQLException {
         return connLogic.prepareCachedStatement((Connection) connLogic, METHOD_TABLES[TABLE_CONNECTION][methodIdx], args);
     }
 
-    /**
-     * Bridges {@code ConnectionBytecodeProxy} cached {@code prepareCall} calls to
-     * {@link ConnectionProxyLogic#prepareCachedCall(Connection, Method, Object[])}.
-     */
+    /** Bridges {@code ConnectionBytecodeProxy} cached {@code prepareCall} calls to {@link ConnectionProxyLogic}. */
     static CallableStatement prepareCachedCall(ConnectionProxyLogic connLogic, int methodIdx, Object[] args)
             throws SQLException {
         return connLogic.prepareCachedCall((Connection) connLogic, METHOD_TABLES[TABLE_CONNECTION][methodIdx], args);
@@ -316,19 +215,15 @@ final class JdbcBytecodeDispatch {
     /**
      * Callback invoked by {@code ConnectionBytecodeProxy#newStatement} on a {@link StatementCache} miss
      * to create the underlying raw {@link PreparedStatement} or {@link CallableStatement} without reflection.
-     *
-     * @param connLogic the active connection proxy logic holding the raw target {@link Connection}
-     * @param method    the {@code prepareStatement} or {@code prepareCall} overload being prepared
-     * @param args      the boxed preparation arguments stored in the cache key
-     * @return the newly prepared raw JDBC statement
-     * @throws SQLException if the underlying JDBC driver throws an exception
      */
     static PreparedStatement newStatement(ConnectionProxyLogic connLogic, Method method, Object[] args) throws SQLException {
-        for (var i = 0; i < CONN_PREPARE_METHODS.length; i++) {
-            var m = CONN_PREPARE_METHODS[i];
+        var methods = SPREADER_METHODS[TABLE_CONNECTION];
+        var handles = SPREADER_HANDLES[TABLE_CONNECTION];
+        for (var i = 0; i < methods.length; i++) {
+            var m = methods[i];
             if (m == method || m.equals(method)) {
                 try {
-                    return (PreparedStatement) CONN_PREPARE_HANDLES[i].invokeExact(connLogic.target, args);
+                    return (PreparedStatement) handles[i].invokeExact(connLogic.target, args);
                 } catch (Throwable t) {
                     throw connLogic.handleException(method, args, t);
                 }
@@ -337,33 +232,22 @@ final class JdbcBytecodeDispatch {
         throw new ViburDBCPException("Unexpected method passed to newStatement() " + method);
     }
 
-    /**
-     * Bridges {@code *StatementBytecodeProxy} hooked {@code execute*} calls to
-     * {@link StatementProxyLogic#executeWithHooks(Statement, Method, Object[])}.
-     */
+    /** Bridges {@code *StatementBytecodeProxy} hooked {@code execute*} calls to {@link StatementProxyLogic}. */
     static Object executeWithHooks(StatementProxyLogic stmtLogic, int tableId, int methodIdx, Object[] args)
             throws SQLException {
         return stmtLogic.executeWithHooks((Statement) stmtLogic, METHOD_TABLES[tableId][methodIdx], args);
     }
 
     /**
-     * Terminal execution callback invoked by {@link StatementProxyLogic#executeWithHooks} at the end of a
-     * {@code StatementExecution} hook chain. Dispatches via pre-adapted {@link #EXEC_HANDLES} when the hook
-     * chain preserves the original {@link Method}, falling back to reflective invocation only if a custom
-     * hook substitutes a different {@link Method}.
-     *
-     * @param stmtLogic the active statement proxy logic holding the raw target {@link Statement}
-     * @param tableId   one of {@link #TABLE_STATEMENT}, {@link #TABLE_PREPARED_STATEMENT}, or {@link #TABLE_CALLABLE_STATEMENT}
-     * @param method    the {@code execute*} method passed through the hook chain
-     * @param args      the boxed execution arguments passed through the hook chain
-     * @return the boxed result of the driver {@code execute*} call
-     * @throws SQLException if the underlying JDBC driver throws an exception
+     * Terminal execution callback invoked at the end of a {@code StatementExecution} hook chain. Dispatches via
+     * pre-adapted {@link #SPREADER_HANDLES} when the hook chain preserves the original {@link Method}, falling back
+     * to reflective invocation only if a custom hook substitutes a different {@link Method}.
      */
     static Object invokeExecuteTarget(StatementProxyLogic stmtLogic, int tableId,
                                       Method method, Object[] args) throws SQLException {
         try {
-            var methods = EXEC_METHODS[tableId];
-            var handles = EXEC_HANDLES[tableId];
+            var methods = SPREADER_METHODS[tableId];
+            var handles = SPREADER_HANDLES[tableId];
             for (var i = 0; i < methods.length; i++) {
                 if (methods[i] == method) {
                     return handles[i].invokeExact(stmtLogic.target, args);
@@ -379,20 +263,13 @@ final class JdbcBytecodeDispatch {
         }
     }
 
-    /**
-     * Bridges caught exceptions from generated proxy methods to
-     * {@link AbstractProxyLogic#handleException(Method, Object[], Throwable)}, resolving the {@link Method}
-     * from {@link #METHOD_TABLES} only when {@code DEBUG} logging is enabled.
-     */
+    /** Bridges caught exceptions from generated proxy methods to {@link AbstractProxyLogic#handleException}. */
     static SQLException handleException(AbstractProxyLogic<?> logic, int tableId, int methodIdx,
                                         Object[] args, Throwable cause) {
         return logic.handleException(logic.isDebugEnabled() ? METHOD_TABLES[tableId][methodIdx] : null, args, cause);
     }
 
-    /**
-     * Bridges caught exceptions from the unhooked direct {@code Statement.execute*} fast path to
-     * {@link #handleException}, ensuring {@link StatementProxyLogic#prepareForNextExecution()} always runs.
-     */
+    /** Bridges caught exceptions from the unhooked direct {@code Statement.execute*} fast path. */
     static SQLException handleDirectExecuteException(StatementProxyLogic stmtLogic, int tableId, int methodIdx,
                                                      Object[] args, Throwable cause) {
         try {
@@ -402,10 +279,7 @@ final class JdbcBytecodeDispatch {
         }
     }
 
-    /**
-     * Validates that a hook-mutated reference argument is {@code null} or assignable to {@code expectedType},
-     * throwing {@link IllegalArgumentException} on type mismatch to match {@link Method#invoke}.
-     */
+    /** Validates that a hook-mutated reference argument is {@code null} or assignable to {@code expectedType}. */
     static Object checkRefArg(Class<?> expectedType, Object arg) {
         if (arg == null || expectedType.isInstance(arg)) {
             return arg;
@@ -413,7 +287,6 @@ final class JdbcBytecodeDispatch {
         throw argumentTypeMismatch();
     }
 
-    /** Unboxes a hook-mutated {@code boolean} argument per JLS §5.1.7, rejecting non-{@link Boolean} values. */
     static boolean unboxBoolean(Object arg) {
         if (arg instanceof Boolean v) {
             return v;
@@ -421,7 +294,6 @@ final class JdbcBytecodeDispatch {
         throw argumentTypeMismatch();
     }
 
-    /** Unboxes a hook-mutated {@code byte} argument per JLS §5.1.7, rejecting narrowing conversions. */
     static byte unboxByte(Object arg) {
         if (arg instanceof Byte v) {
             return v;
@@ -429,7 +301,6 @@ final class JdbcBytecodeDispatch {
         throw argumentTypeMismatch();
     }
 
-    /** Unboxes/widens a hook-mutated {@code short} argument per JLS §5.1.2 ({@code byte}, {@code short}). */
     static short unboxShort(Object arg) {
         return switch (arg) {
             case Short v -> v;
@@ -438,7 +309,6 @@ final class JdbcBytecodeDispatch {
         };
     }
 
-    /** Unboxes a hook-mutated {@code char} argument per JLS §5.1.7, rejecting non-{@link Character} values. */
     static char unboxChar(Object arg) {
         if (arg instanceof Character v) {
             return v;
@@ -446,53 +316,31 @@ final class JdbcBytecodeDispatch {
         throw argumentTypeMismatch();
     }
 
-    /** Unboxes/widens a hook-mutated {@code int} argument per JLS §5.1.2 ({@code byte}, {@code short}, {@code char}, {@code int}). */
+    /** Unboxes/widens an {@code int} argument per JLS §5.1.2 ({@code byte}, {@code short}, {@code char}, {@code int}). */
     static int unboxInt(Object arg) {
         return switch (arg) {
             case Integer v -> v;
-            case Byte v -> v;
             case Short v -> v;
+            case Byte v -> v;
             case Character v -> v;
             case null, default -> throw argumentTypeMismatch();
         };
     }
 
-    /** Unboxes/widens a hook-mutated {@code long} argument per JLS §5.1.2 ({@code byte}, {@code short}, {@code char}, {@code int}, {@code long}). */
     static long unboxLong(Object arg) {
-        return switch (arg) {
-            case Long v -> v;
-            case Integer v -> v;
-            case Byte v -> v;
-            case Short v -> v;
-            case Character v -> v;
-            case null, default -> throw argumentTypeMismatch();
-        };
+        return arg instanceof Long v ? v : unboxInt(arg);
     }
 
-    /** Unboxes/widens a hook-mutated {@code float} argument per JLS §5.1.2 ({@code byte}, {@code short}, {@code char}, {@code int}, {@code long}, {@code float}). */
     static float unboxFloat(Object arg) {
-        return switch (arg) {
-            case Float v -> v;
-            case Integer v -> v;
-            case Long v -> v;
-            case Byte v -> v;
-            case Short v -> v;
-            case Character v -> v;
-            case null, default -> throw argumentTypeMismatch();
-        };
+        return arg instanceof Float v ? v : unboxLong(arg);
     }
 
-    /** Unboxes/widens a hook-mutated {@code double} argument per JLS §5.1.2 (all numeric primitives and {@code char}). */
     static double unboxDouble(Object arg) {
         return switch (arg) {
             case Double v -> v;
             case Float v -> v;
-            case Integer v -> v;
-            case Long v -> v;
-            case Byte v -> v;
-            case Short v -> v;
-            case Character v -> v;
-            case null, default -> throw argumentTypeMismatch();
+            case null -> throw argumentTypeMismatch();
+            default -> unboxLong(arg);
         };
     }
 
@@ -503,50 +351,27 @@ final class JdbcBytecodeDispatch {
     //////// Bytecode class & method generation: ////////
 
     /**
-     * Generates, defines, and verifies a concrete {@code *BytecodeProxy} subclass for a single JDBC interface,
-     * populates its {@link #METHOD_TABLES} (and {@link #EXEC_METHODS}/{@link #EXEC_HANDLES} for statement types),
-     * and returns a strongly-typed constructor {@link MethodHandle}.
-     *
-     * @param tableId            the {@code TABLE_*} slot identifying this proxy class
-     * @param internalName       JVM internal name of the class to generate (e.g. {@code org/vibur/dbcp/proxy/ConnectionBytecodeProxy})
-     * @param baseClass          the shared {@code *ProxyLogic} superclass to extend
-     * @param primaryIface       the primary JDBC interface whose methods will be generated
-     * @param implementedIfaces  all interfaces declared on the generated class
-     * @param getParentMethod    name of the parent-accessor method (e.g. {@code "getConnection"} or {@code "getStatement"}), or {@code null}
-     * @param parentTypeDesc     return descriptor of {@code getParentMethod}, or {@code null}
-     * @param baseCtorParamTypes parameter types of the {@code baseClass} constructor to forward to
-     * @return a constructor {@link MethodHandle} typed to return {@code primaryIface}
-     * @throws Throwable if bytecode generation, class definition, or constructor handle lookup fails
+     * Generates, defines, and verifies a concrete {@code *BytecodeProxy} subclass for {@code primaryIface},
+     * populates its {@link #METHOD_TABLES} (and {@link #SPREADER_HANDLES} where applicable), and returns a
+     * strongly-typed constructor {@link MethodHandle}.
      */
     private static MethodHandle generateProxy(int tableId,
-                                              String internalName,
                                               Class<?> baseClass,
                                               Class<?> primaryIface,
-                                              Class<?>[] implementedIfaces,
-                                              String getParentMethod,
-                                              ClassDesc parentTypeDesc,
                                               Class<?>... baseCtorParamTypes) throws Throwable {
-        var thisDesc = ClassDesc.ofInternalName(internalName);
+        var thisDesc = ClassDesc.of("org.vibur.dbcp.proxy", primaryIface.getSimpleName() + "BytecodeProxy");
         var baseDesc = cd(baseClass);
         var primaryIfaceDesc = cd(primaryIface);
         var isConnection = tableId == TABLE_CONNECTION;
         var isStatement = baseClass == StatementProxyLogic.class;
         var isResultSet = tableId == TABLE_RESULT_SET;
-
-        var ifaceDescs = new ClassDesc[implementedIfaces.length];
-        for (var i = 0; i < implementedIfaces.length; i++) {
-            ifaceDescs[i] = cd(implementedIfaces[i]);
-        }
-
-        var ctorParamDescs = new ClassDesc[baseCtorParamTypes.length];
-        for (var i = 0; i < baseCtorParamTypes.length; i++) {
-            ctorParamDescs[i] = cd(baseCtorParamTypes[i]);
-        }
-        var ctorMtd = MethodTypeDesc.of(ConstantDescs.CD_void, ctorParamDescs);
+        var getParentMethod = isConnection ? null : (isResultSet ? "getStatement" : "getConnection");
+        var parentTypeDesc = isConnection ? null : (isResultSet ? CD_STATEMENT : CD_CONNECTION);
+        var ctorMtd = mtd(void.class, baseCtorParamTypes);
 
         var generatedMethods = new ArrayList<Method>();
-        var execMethods = isStatement ? new ArrayList<Method>() : null;
-        var execHandles = isStatement ? new ArrayList<MethodHandle>() : null;
+        var spreaderMethods = (isConnection || isStatement) ? new ArrayList<Method>() : null;
+        var spreaderHandles = (isConnection || isStatement) ? new ArrayList<MethodHandle>() : null;
         var emittedSignatures = new HashSet<String>();
 
         for (var m : primaryIface.getMethods()) {
@@ -558,23 +383,27 @@ final class JdbcBytecodeDispatch {
                 continue;
             }
             generatedMethods.add(m);
-            if (isStatement && m.getName().startsWith("execute")) {
-                execMethods.add(m);
-                execHandles.add(adaptExecHandle(m));
+            var n = m.getName();
+            if (isConnection && (n == "prepareStatement" || n == "prepareCall")) {
+                spreaderMethods.add(m);
+                spreaderHandles.add(adaptSpreaderHandle(m, Connection.class, PreparedStatement.class));
+            } else if (isStatement && n.startsWith("execute")) {
+                spreaderMethods.add(m);
+                spreaderHandles.add(adaptSpreaderHandle(m, Statement.class, Object.class));
             }
         }
 
         METHOD_TABLES[tableId] = generatedMethods.toArray(Method[]::new);
-        if (isStatement) {
-            EXEC_METHODS[tableId] = execMethods.toArray(Method[]::new);
-            EXEC_HANDLES[tableId] = execHandles.toArray(MethodHandle[]::new);
+        if (spreaderMethods != null) {
+            SPREADER_METHODS[tableId] = spreaderMethods.toArray(Method[]::new);
+            SPREADER_HANDLES[tableId] = spreaderHandles.toArray(MethodHandle[]::new);
         }
 
         var classBytes = ClassFile.of().build(thisDesc, cb -> {
             cb.withVersion(JAVA_24_VERSION, 0);
             cb.withFlags(ACC_PUBLIC | ACC_FINAL | ACC_SUPER);
             cb.withSuperclass(baseDesc);
-            cb.withInterfaceSymbols(ifaceDescs);
+            cb.withInterfaceSymbols(primaryIfaceDesc);
 
             cb.withMethodBody(ConstantDescs.INIT_NAME, ctorMtd, ACC_PUBLIC, code -> {
                 code.aload(0);
@@ -586,22 +415,22 @@ final class JdbcBytecodeDispatch {
             });
 
             if (isConnection) {
-                cb.withMethodBody("newStatement", MTD_NEW_STATEMENT, ACC_FINAL, code -> {
+                cb.withMethodBody("newStatement", mtd(PreparedStatement.class, Method.class, Object[].class), ACC_FINAL, code -> {
                     code.aload(0);
                     code.aload(1);
                     code.aload(2);
-                    code.invokestatic(CD_BYTECODE_DISPATCH, "newStatement", MTD_DISPATCH_NEW_STATEMENT);
+                    code.invokestatic(CD_BYTECODE_DISPATCH, "newStatement",
+                            mtd(PreparedStatement.class, ConnectionProxyLogic.class, Method.class, Object[].class));
                     code.areturn();
                 });
-            }
-
-            if (isStatement) {
-                cb.withMethodBody("invokeExecuteTarget", MTD_INVOKE_EXEC_TARGET, ACC_FINAL, code -> {
+            } else if (isStatement) {
+                cb.withMethodBody("invokeExecuteTarget", mtd(Object.class, Method.class, Object[].class), ACC_FINAL, code -> {
                     code.aload(0);
                     code.loadConstant(tableId);
                     code.aload(1);
                     code.aload(2);
-                    code.invokestatic(CD_BYTECODE_DISPATCH, "invokeExecuteTarget", MTD_DISPATCH_INVOKE_EXEC_TARGET);
+                    code.invokestatic(CD_BYTECODE_DISPATCH, "invokeExecuteTarget",
+                            mtd(Object.class, StatementProxyLogic.class, int.class, Method.class, Object[].class));
                     code.areturn();
                 });
             }
@@ -626,19 +455,8 @@ final class JdbcBytecodeDispatch {
     }
 
     /**
-     * Emits the bytecode body for a single JDBC interface method {@code m}.
-     *
-     * <p>Each method is classified once at generation time into one of three categories:
-     * <ol>
-     *   <li><b>Unrestricted methods</b> ({@code unwrap}, {@code isWrapperFor}, {@code isClosed}, {@code close},
-     *       {@code Connection.isValid}, {@code Connection.abort}) — allowed on closed proxies and bypass
-     *       {@code MethodInvocation} hooks.</li>
-     *   <li><b>Intercepted restricted methods</b> — guarded by {@link #emitRestrictedEntry} followed by
-     *       specialized proxy wrapping, statement caching, parameter recording, execution hooks, or
-     *       transaction/ResultSet lifecycle callbacks on {@code *ProxyLogic}.</li>
-     *   <li><b>Pass-through restricted methods</b> — guarded by {@link #emitRestrictedEntry} and forwarded
-     *       directly to {@code this.target} with unboxed JVM arguments via {@link #emitTargetInvokeTryCatch}.</li>
-     * </ol>
+     * Emits the bytecode body for a single JDBC interface method {@code m}, classifying it once at generation
+     * time as (1) unrestricted, (2) intercepted restricted, or (3) direct pass-through restricted.
      */
     private static void emitProxyMethod(CodeBuilder code,
                                         int tableId,
@@ -664,7 +482,7 @@ final class JdbcBytecodeDispatch {
                     emitUnrestrictedTrace(code, tableId, paramTypes, methodIdx);
                     code.aload(0);
                     code.aload(1);
-                    code.invokevirtual(CD_ABSTRACT_LOGIC, "doUnwrap", MTD_UNWRAP);
+                    code.invokevirtual(CD_ABSTRACT_LOGIC, "doUnwrap", mtd(Object.class, Class.class));
                     code.areturn();
                     return;
                 }
@@ -674,7 +492,7 @@ final class JdbcBytecodeDispatch {
                     emitUnrestrictedTrace(code, tableId, paramTypes, methodIdx);
                     code.aload(0);
                     code.aload(1);
-                    code.invokevirtual(CD_ABSTRACT_LOGIC, "doIsWrapperFor", MTD_IS_WRAPPER);
+                    code.invokevirtual(CD_ABSTRACT_LOGIC, "doIsWrapperFor", mtd(boolean.class, Class.class));
                     code.ireturn();
                     return;
                 }
@@ -713,7 +531,7 @@ final class JdbcBytecodeDispatch {
                     emitGuardedCall(code, tableId, paramTypes, methodIdx, tryBlock -> {
                         tryBlock.aload(0);
                         tryBlock.iload(1);
-                        tryBlock.invokevirtual(CD_CONN_LOGIC, "processIsValid", MTD_INT_BOOLEAN);
+                        tryBlock.invokevirtual(CD_CONN_LOGIC, "processIsValid", mtd(boolean.class, int.class));
                         tryBlock.ireturn();
                     });
                     return;
@@ -725,7 +543,8 @@ final class JdbcBytecodeDispatch {
                     code.aload(0);
                     code.loadConstant(methodIdx);
                     code.aload(1);
-                    code.invokestatic(CD_BYTECODE_DISPATCH, "processAbort", MTD_DISPATCH_ABORT);
+                    code.invokestatic(CD_BYTECODE_DISPATCH, "processAbort",
+                            mtd(void.class, ConnectionProxyLogic.class, int.class, Executor.class));
                     code.return_();
                     return;
                 }
@@ -737,7 +556,7 @@ final class JdbcBytecodeDispatch {
 
         if (paramCount == 0 && name == getParentMethod) {
             code.aload(0);
-            code.invokevirtual(CD_CHILD_LOGIC, "parentProxy", MTD_OBJ);
+            code.invokevirtual(CD_CHILD_LOGIC, "parentProxy", mtd(Object.class));
             code.checkcast(parentTypeDesc);
             code.areturn();
             return;
@@ -771,7 +590,7 @@ final class JdbcBytecodeDispatch {
                             emitRawTargetInvoke(tryBlock, primaryIfaceDesc, name, mtd, paramTypes);
                             tryBlock.aload(0);
                             tryBlock.iload(1);
-                            tryBlock.invokevirtual(CD_CONN_LOGIC, "afterSetAutoCommit", MTD_BOOL_VOID);
+                            tryBlock.invokevirtual(CD_CONN_LOGIC, "afterSetAutoCommit", mtd(void.class, boolean.class));
                             tryBlock.return_();
                         });
                         return;
@@ -818,7 +637,7 @@ final class JdbcBytecodeDispatch {
                     } else if (paramCount == 1 && paramTypes[0] == int.class) {
                         code.aload(0);
                         code.iload(1);
-                        code.invokevirtual(CD_STMT_LOGIC, "beforeMoreResults", MTD_INT_VOID);
+                        code.invokevirtual(CD_STMT_LOGIC, "beforeMoreResults", mtd(void.class, int.class));
                     }
                 }
                 case "getResultSet", "getGeneratedKeys" -> {
@@ -850,12 +669,7 @@ final class JdbcBytecodeDispatch {
         emitTargetInvokeTryCatch(code, tableId, primaryIfaceDesc, name, mtd, paramTypes, returnType, methodIdx);
     }
 
-    /**
-     * Emits {@code Connection.prepareStatement} or {@code Connection.prepareCall} bytecode that checks
-     * {@code this.statementCache != null} at runtime: when caching is enabled, arguments are boxed into a cache
-     * lookup via {@code cachedHelperName}; otherwise the raw statement is created directly without boxing and
-     * wrapped via {@code wrapHelperName}.
-     */
+    /** Emits {@code Connection.prepareStatement} or {@code prepareCall} with runtime {@code statementCache} check. */
     private static void emitCachedOrDirectPrepare(CodeBuilder code,
                                                   int tableId,
                                                   ClassDesc primaryIfaceDesc,
@@ -881,11 +695,7 @@ final class JdbcBytecodeDispatch {
                 CD_CONN_LOGIC, wrapHelperName, wrapHelperMtd, true);
     }
 
-    /**
-     * Emits a guarded call to {@code this.target} and passes {@code this} (as parent proxy) together with the
-     * returned raw JDBC child object ({@link Statement}, {@link PreparedStatement}, {@link CallableStatement},
-     * {@link DatabaseMetaData}, or {@link ResultSet}) to {@code wrapMethodName} on {@code baseOwner}.
-     */
+    /** Invokes {@code this.target} inside a guarded block and wraps the returned raw child JDBC object in a proxy. */
     private static void emitWrappedTargetCall(CodeBuilder code,
                                               int tableId,
                                               ClassDesc primaryIfaceDesc,
@@ -912,12 +722,7 @@ final class JdbcBytecodeDispatch {
         });
     }
 
-    /**
-     * Emits {@code PreparedStatement} / {@code CallableStatement} {@code setXyz(...)} methods.
-     * Forwards the unboxed arguments to {@code this.target} first, and upon success boxes and records
-     * {@code [typeLabel, arg0, arg1, ...]} via {@link StatementProxyLogic#recordSqlParam} when
-     * {@code this.logSqlQueryParams} is {@code true}.
-     */
+    /** Emits {@code setXyz(...)}: invokes {@code this.target} first, then records parameters if {@code logSqlQueryParams}. */
     private static void emitStatementSetBody(CodeBuilder code,
                                              int tableId,
                                              ClassDesc primaryIfaceDesc,
@@ -929,40 +734,19 @@ final class JdbcBytecodeDispatch {
         var paramTypeLabel = m.getName().substring(3); // strips "set"
         emitGuardedCall(code, tableId, paramTypes, methodIdx, tryBlock -> {
             emitRawTargetInvoke(tryBlock, primaryIfaceDesc, m.getName(), mtd, paramTypes);
-            var resSlot = -1;
-            TypeKind retKind = null;
-            if (returnType != void.class) {
-                retKind = TypeKind.from(returnType);
-                resSlot = tryBlock.allocateLocal(retKind);
-                tryBlock.storeLocal(retKind, resSlot);
-            }
-            tryBlock.aload(0);
-            tryBlock.getfield(CD_STMT_LOGIC, "logSqlQueryParams", ConstantDescs.CD_boolean);
-            tryBlock.ifThen(Opcode.IFNE, logBlock -> {
-                logBlock.aload(0);
-                emitBuildArgsArray(logBlock, paramTypes, paramTypeLabel);
-                logBlock.invokevirtual(CD_STMT_LOGIC, "recordSqlParam", MTD_OBJ_ARRAY_VOID);
+            emitReturnAfter(tryBlock, returnType, after -> {
+                after.aload(0);
+                after.getfield(CD_STMT_LOGIC, "logSqlQueryParams", ConstantDescs.CD_boolean);
+                after.ifThen(Opcode.IFNE, logBlock -> {
+                    logBlock.aload(0);
+                    emitBuildArgsArray(logBlock, paramTypes, paramTypeLabel);
+                    logBlock.invokevirtual(CD_STMT_LOGIC, "recordSqlParam", MTD_OBJ_ARRAY_VOID);
+                });
             });
-            if (returnType == void.class) {
-                tryBlock.return_();
-            } else {
-                tryBlock.loadLocal(retKind, resSlot);
-                tryBlock.return_(retKind);
-            }
         });
     }
 
-    /**
-     * Emits {@code Statement.execute*} methods. Performs pre-execution SQL/ResultSet bookkeeping and then
-     * branches on {@code this.hasExecutionHooks}:
-     * <ul>
-     *   <li>When execution hooks are active (slow-query logging, query statistics, or custom hooks), boxes
-     *       arguments once and delegates to {@link #executeWithHooks(StatementProxyLogic, int, int, Object[])}.</li>
-     *   <li>When no execution hooks are active, invokes {@code this.target.execute*(...)} directly without
-     *       boxing, wraps the returned {@link ResultSet} for {@code executeQuery}, and resets parameters via
-     *       {@link StatementProxyLogic#prepareForNextExecution()}.</li>
-     * </ul>
-     */
+    /** Emits {@code Statement.execute*} branching on {@code hasExecutionHooks} between hooked and direct fast paths. */
     private static void emitStatementExecuteBody(CodeBuilder code,
                                                  int tableId,
                                                  ClassDesc primaryIfaceDesc,
@@ -976,7 +760,7 @@ final class JdbcBytecodeDispatch {
         if (paramTypes.length >= 1 && paramTypes[0] == String.class) {
             code.aload(0);
             code.aload(code.parameterSlot(0));
-            code.invokevirtual(CD_STMT_LOGIC, "beforeExecuteWithSql", MTD_STRING_VOID);
+            code.invokevirtual(CD_STMT_LOGIC, "beforeExecuteWithSql", mtd(void.class, String.class));
         } else {
             code.aload(0);
             code.invokevirtual(CD_STMT_LOGIC, "beforeExecuteNoSql", MTD_VOID);
@@ -1007,19 +791,10 @@ final class JdbcBytecodeDispatch {
                                     tryBlock.aload(rawRsSlot);
                                     tryBlock.invokevirtual(CD_STMT_LOGIC, "wrapResultSet", MTD_WRAP_RS);
                                 }
-                                if (returnType == void.class) {
-                                    tryBlock.aload(0);
-                                    tryBlock.invokevirtual(CD_STMT_LOGIC, "prepareForNextExecution", MTD_VOID);
-                                    tryBlock.return_();
-                                } else {
-                                    var retKind = TypeKind.from(returnType);
-                                    var resSlot = tryBlock.allocateLocal(retKind);
-                                    tryBlock.storeLocal(retKind, resSlot);
-                                    tryBlock.aload(0);
-                                    tryBlock.invokevirtual(CD_STMT_LOGIC, "prepareForNextExecution", MTD_VOID);
-                                    tryBlock.loadLocal(retKind, resSlot);
-                                    tryBlock.return_(retKind);
-                                }
+                                emitReturnAfter(tryBlock, returnType, after -> {
+                                    after.aload(0);
+                                    after.invokevirtual(CD_STMT_LOGIC, "prepareForNextExecution", MTD_VOID);
+                                });
                             },
                             catchBuilder -> catchBuilder.catching(ConstantDescs.CD_Throwable, catchBlock ->
                                     emitExceptionCatchBody(catchBlock, tableId, "handleDirectExecuteException",
@@ -1028,10 +803,22 @@ final class JdbcBytecodeDispatch {
                 });
     }
 
-    /**
-     * Emits an optional {@code TRACE}-logging guard for unrestricted methods, boxing method arguments and
-     * calling {@link #traceUnrestricted(AbstractProxyLogic, int, int, Object[])} only when {@code this.traceEntry} is {@code true}.
-     */
+    /** Preserves an optional return value across {@code postAction}, then emits the typed return instruction. */
+    private static void emitReturnAfter(CodeBuilder code, Class<?> returnType, Consumer<CodeBuilder> postAction) {
+        if (returnType == void.class) {
+            postAction.accept(code);
+            code.return_();
+        } else {
+            var retKind = TypeKind.from(returnType);
+            var resSlot = code.allocateLocal(retKind);
+            code.storeLocal(retKind, resSlot);
+            postAction.accept(code);
+            code.loadLocal(retKind, resSlot);
+            code.return_(retKind);
+        }
+    }
+
+    /** Emits an optional {@code TRACE}-logging guard for unrestricted methods when {@code this.traceEntry} is {@code true}. */
     private static void emitUnrestrictedTrace(CodeBuilder code, int tableId, Class<?>[] paramTypes, int methodIdx) {
         code.aload(0);
         code.getfield(CD_ABSTRACT_LOGIC, "traceEntry", ConstantDescs.CD_boolean);
@@ -1045,15 +832,10 @@ final class JdbcBytecodeDispatch {
     }
 
     /**
-     * Emits the entry guard for all restricted JDBC methods, branching on {@code this.slowEntry} between
-     * {@link AbstractProxyLogic#restrictedEntry()} (closed/invalidation check + connection tracking only, zero allocations)
-     * and {@link #slowRestrictedEntry(AbstractProxyLogic, int, int, Object[])} ({@code TRACE} logging and
-     * {@code MethodInvocation} hooks, writing back any hook-mutated arguments into the method's parameter slots).
+     * Emits the entry guard for restricted JDBC methods, branching on {@code this.slowEntry} between zero-allocation
+     * {@link AbstractProxyLogic#restrictedEntry()} and {@link #slowRestrictedEntry} (with hook argument write-back).
      */
-    private static void emitRestrictedEntry(CodeBuilder code,
-                                            int tableId,
-                                            Class<?>[] paramTypes,
-                                            int methodIdx) {
+    private static void emitRestrictedEntry(CodeBuilder code, int tableId, Class<?>[] paramTypes, int methodIdx) {
         code.aload(0);
         code.getfield(CD_ABSTRACT_LOGIC, "slowEntry", ConstantDescs.CD_boolean);
         code.ifThenElse(Opcode.IFEQ,
@@ -1083,9 +865,7 @@ final class JdbcBytecodeDispatch {
                 });
     }
 
-    /**
-     * Emits a guarded direct pass-through call to {@code this.target} and returns its typed result.
-     */
+    /** Emits a guarded direct pass-through call to {@code this.target} and returns its typed result. */
     private static void emitTargetInvokeTryCatch(CodeBuilder code,
                                                  int tableId,
                                                  ClassDesc primaryIfaceDesc,
@@ -1100,10 +880,7 @@ final class JdbcBytecodeDispatch {
         });
     }
 
-    /**
-     * Emits an unboxed {@code invokeinterface} call against {@code this.target}, loading each parameter
-     * directly from its local JVM slot.
-     */
+    /** Emits an unboxed {@code invokeinterface} call against {@code this.target} from local JVM parameter slots. */
     private static void emitRawTargetInvoke(CodeBuilder code,
                                             ClassDesc primaryIfaceDesc,
                                             String methodName,
@@ -1118,10 +895,7 @@ final class JdbcBytecodeDispatch {
         code.invokeinterface(primaryIfaceDesc, methodName, mtd);
     }
 
-    /**
-     * Wraps {@code tryBody} in a {@code catch (Throwable)} handler that delegates exception processing
-     * to {@link #handleException(AbstractProxyLogic, int, int, Object[], Throwable)}.
-     */
+    /** Wraps {@code tryBody} in a {@code catch (Throwable)} block delegating to {@link #handleException}. */
     private static void emitGuardedCall(CodeBuilder code,
                                         int tableId,
                                         Class<?>[] paramTypes,
@@ -1135,11 +909,7 @@ final class JdbcBytecodeDispatch {
         );
     }
 
-    /**
-     * Emits the body of a {@code catch (Throwable)} block: boxes method parameters into an {@code Object[]}
-     * only if {@link AbstractProxyLogic#isDebugEnabled()} is {@code true} (passing {@code null} otherwise),
-     * invokes {@code handlerMethodName} on {@link JdbcBytecodeDispatch}, and throws the returned {@link SQLException}.
-     */
+    /** Boxes arguments only when {@code DEBUG} is enabled, invokes {@code handlerMethodName}, and throws the result. */
     private static void emitExceptionCatchBody(CodeBuilder catchBlock,
                                                int tableId,
                                                String handlerMethodName,
@@ -1178,9 +948,8 @@ final class JdbcBytecodeDispatch {
 
     /**
      * Returns {@code true} if {@code ifaceMethod} is already implemented by a concrete class method on
-     * {@code baseClass} (such as {@link Object#equals}, {@link Object#hashCode}, {@link Object#toString}, or
-     * {@code ConnectionProxyLogic#invalidate}). Interface {@code default} methods deliberately return
-     * {@code false} so that underlying JDBC driver overrides are still proxied.
+     * {@code baseClass} (e.g. {@code equals}, {@code hashCode}, {@code toString}); interface {@code default}
+     * methods return {@code false} so underlying JDBC driver overrides are still proxied.
      */
     private static boolean isImplementedByBaseClass(Class<?> baseClass, Method ifaceMethod) {
         try {
@@ -1193,25 +962,17 @@ final class JdbcBytecodeDispatch {
         }
     }
 
-    /**
-     * Adapts a reflective {@code Statement.execute*} method into a spreader {@link MethodHandle} with the
-     * normalized signature {@code (Statement, Object[])Object} for {@link #EXEC_HANDLES}.
-     */
-    private static MethodHandle adaptExecHandle(Method m) throws IllegalAccessException {
+    /** Adapts reflective method {@code m} into a spreader {@link MethodHandle} of type {@code (receiverType, Object[])returnType}. */
+    private static MethodHandle adaptSpreaderHandle(Method m, Class<?> receiverType, Class<?> returnType)
+            throws IllegalAccessException {
         var mh = LOOKUP.unreflect(m);
-        if (m.getParameterCount() == 0) {
-            mh = MethodHandles.dropArguments(mh, 1, Object[].class);
-        } else {
-            mh = mh.asSpreader(Object[].class, m.getParameterCount());
-        }
-        return mh.asType(MethodType.methodType(Object.class, Statement.class, Object[].class));
+        mh = m.getParameterCount() == 0
+                ? MethodHandles.dropArguments(mh, 1, Object[].class)
+                : mh.asSpreader(Object[].class, m.getParameterCount());
+        return mh.asType(MethodType.methodType(returnType, receiverType, Object[].class));
     }
 
-    /**
-     * Emits bytecode that allocates and populates a boxed {@code Object[]} containing the current method's
-     * parameters (optionally prefixed at index {@code 0} with {@code prefixElement}, used for SQL parameter type
-     * tags such as {@code "Int"}), or pushes {@code null} when there are zero parameters and no prefix.
-     */
+    /** Emits bytecode allocating a boxed {@code Object[]} of method parameters (optionally prefixed with {@code prefixElement}). */
     private static void emitBuildArgsArray(CodeBuilder code, Class<?>[] paramTypes, String prefixElement) {
         if (prefixElement == null && paramTypes.length == 0) {
             code.aconst_null();
@@ -1237,58 +998,22 @@ final class JdbcBytecodeDispatch {
         }
     }
 
-    /**
-     * Loads a single method parameter from local variable {@code slot} onto the operand stack, boxing primitive
-     * values via their standard {@code valueOf} factory method.
-     */
+    /** Loads a single parameter from {@code slot}, boxing primitives via {@code valueOf}. */
     private static void emitLoadAndBoxParam(CodeBuilder code, Class<?> pt, int slot) {
         if (!pt.isPrimitive()) {
             code.aload(slot);
-        } else if (pt == int.class) {
-            code.iload(slot);
-            code.invokestatic(ConstantDescs.CD_Integer, "valueOf",
-                    MethodTypeDesc.of(ConstantDescs.CD_Integer, ConstantDescs.CD_int));
-        } else if (pt == long.class) {
-            code.lload(slot);
-            code.invokestatic(ConstantDescs.CD_Long, "valueOf",
-                    MethodTypeDesc.of(ConstantDescs.CD_Long, ConstantDescs.CD_long));
-        } else if (pt == boolean.class) {
-            code.iload(slot);
-            code.invokestatic(ConstantDescs.CD_Boolean, "valueOf",
-                    MethodTypeDesc.of(ConstantDescs.CD_Boolean, ConstantDescs.CD_boolean));
-        } else if (pt == double.class) {
-            code.dload(slot);
-            code.invokestatic(ConstantDescs.CD_Double, "valueOf",
-                    MethodTypeDesc.of(ConstantDescs.CD_Double, ConstantDescs.CD_double));
-        } else if (pt == float.class) {
-            code.fload(slot);
-            code.invokestatic(ConstantDescs.CD_Float, "valueOf",
-                    MethodTypeDesc.of(ConstantDescs.CD_Float, ConstantDescs.CD_float));
-        } else if (pt == byte.class) {
-            code.iload(slot);
-            code.invokestatic(ConstantDescs.CD_Byte, "valueOf",
-                    MethodTypeDesc.of(ConstantDescs.CD_Byte, ConstantDescs.CD_byte));
-        } else if (pt == short.class) {
-            code.iload(slot);
-            code.invokestatic(ConstantDescs.CD_Short, "valueOf",
-                    MethodTypeDesc.of(ConstantDescs.CD_Short, ConstantDescs.CD_short));
-        } else if (pt == char.class) {
-            code.iload(slot);
-            code.invokestatic(ConstantDescs.CD_Character, "valueOf",
-                    MethodTypeDesc.of(ConstantDescs.CD_Character, ConstantDescs.CD_char));
         } else {
-            throw new AssertionError(pt);
+            var spec = PRIM_SPECS.get(pt);
+            code.loadLocal(spec.kind, slot);
+            code.invokestatic(spec.boxDesc, "valueOf", spec.boxMtd);
         }
     }
 
-    /**
-     * Unpacks elements of a hook-processed {@code Object[]} back into the method's JVM parameter local slots
-     * so in-place argument mutations performed by {@code Hook.MethodInvocation} take effect identically to
-     * reflective {@code InvocationHandler} dispatch.
-     */
+    /** Unpacks elements of a hook-processed {@code Object[]} back into the method's JVM parameter local slots. */
     private static void emitUnpackArgsArray(CodeBuilder code, int argsSlot, Class<?>[] paramTypes) {
         for (var i = 0; i < paramTypes.length; i++) {
             var pt = paramTypes[i];
+            var slot = code.parameterSlot(i);
             if (!pt.isPrimitive() && pt != Object.class) {
                 var targetDesc = cd(pt);
                 code.ldc(targetDesc);
@@ -1297,56 +1022,23 @@ final class JdbcBytecodeDispatch {
                 code.aaload();
                 code.invokestatic(CD_BYTECODE_DISPATCH, "checkRefArg", MTD_DISPATCH_CHECK_REF_ARG);
                 code.checkcast(targetDesc);
-                code.astore(code.parameterSlot(i));
+                code.astore(slot);
             } else {
                 code.aload(argsSlot);
                 code.loadConstant(i);
                 code.aaload();
-                emitUnboxOrStoreObjectParamSlot(code, pt, code.parameterSlot(i));
+                if (!pt.isPrimitive()) {
+                    code.astore(slot);
+                } else {
+                    var spec = PRIM_SPECS.get(pt);
+                    code.invokestatic(CD_BYTECODE_DISPATCH, spec.widenHelper, spec.widenMtd);
+                    code.storeLocal(spec.kind, slot);
+                }
             }
         }
     }
 
-    /**
-     * Unboxes (enforcing JLS §5.1.2 primitive widening rules) or stores an {@link Object} parameter into {@code slot}.
-     */
-    private static void emitUnboxOrStoreObjectParamSlot(CodeBuilder code, Class<?> pt, int slot) {
-        if (!pt.isPrimitive()) {
-            code.astore(slot);
-        } else if (pt == int.class) {
-            code.invokestatic(CD_BYTECODE_DISPATCH, "unboxInt", MTD_UNBOX_INT);
-            code.istore(slot);
-        } else if (pt == long.class) {
-            code.invokestatic(CD_BYTECODE_DISPATCH, "unboxLong", MTD_UNBOX_LONG);
-            code.lstore(slot);
-        } else if (pt == boolean.class) {
-            code.invokestatic(CD_BYTECODE_DISPATCH, "unboxBoolean", MTD_UNBOX_BOOLEAN);
-            code.istore(slot);
-        } else if (pt == double.class) {
-            code.invokestatic(CD_BYTECODE_DISPATCH, "unboxDouble", MTD_UNBOX_DOUBLE);
-            code.dstore(slot);
-        } else if (pt == float.class) {
-            code.invokestatic(CD_BYTECODE_DISPATCH, "unboxFloat", MTD_UNBOX_FLOAT);
-            code.fstore(slot);
-        } else if (pt == byte.class) {
-            code.invokestatic(CD_BYTECODE_DISPATCH, "unboxByte", MTD_UNBOX_BYTE);
-            code.istore(slot);
-        } else if (pt == short.class) {
-            code.invokestatic(CD_BYTECODE_DISPATCH, "unboxShort", MTD_UNBOX_SHORT);
-            code.istore(slot);
-        } else if (pt == char.class) {
-            code.invokestatic(CD_BYTECODE_DISPATCH, "unboxChar", MTD_UNBOX_CHAR);
-            code.istore(slot);
-        } else {
-            throw new AssertionError(pt);
-        }
-    }
-
-    /**
-     * Converts the boxed {@link Object} returned on the operand stack by {@code executeWithHooks} into the
-     * declared return type {@code rt} (unboxing primitives, casting reference types, or popping for {@code void})
-     * and emits the corresponding return instruction.
-     */
+    /** Converts the boxed {@link Object} returned by {@code executeWithHooks} to {@code rt} and emits the return instruction. */
     private static void emitUnboxOrCastAndReturn(CodeBuilder code, Class<?> rt) {
         if (rt == void.class) {
             code.pop();
@@ -1356,55 +1048,23 @@ final class JdbcBytecodeDispatch {
                 code.checkcast(cd(rt));
             }
             code.areturn();
-        } else if (rt == int.class) {
-            code.checkcast(ConstantDescs.CD_Integer);
-            code.invokevirtual(ConstantDescs.CD_Integer, "intValue", MethodTypeDesc.of(ConstantDescs.CD_int));
-            code.ireturn();
-        } else if (rt == long.class) {
-            code.checkcast(ConstantDescs.CD_Long);
-            code.invokevirtual(ConstantDescs.CD_Long, "longValue", MethodTypeDesc.of(ConstantDescs.CD_long));
-            code.lreturn();
-        } else if (rt == boolean.class) {
-            code.checkcast(ConstantDescs.CD_Boolean);
-            code.invokevirtual(ConstantDescs.CD_Boolean, "booleanValue", MethodTypeDesc.of(ConstantDescs.CD_boolean));
-            code.ireturn();
-        } else if (rt == double.class) {
-            code.checkcast(ConstantDescs.CD_Double);
-            code.invokevirtual(ConstantDescs.CD_Double, "doubleValue", MethodTypeDesc.of(ConstantDescs.CD_double));
-            code.dreturn();
-        } else if (rt == float.class) {
-            code.checkcast(ConstantDescs.CD_Float);
-            code.invokevirtual(ConstantDescs.CD_Float, "floatValue", MethodTypeDesc.of(ConstantDescs.CD_float));
-            code.freturn();
-        } else if (rt == byte.class) {
-            code.checkcast(ConstantDescs.CD_Byte);
-            code.invokevirtual(ConstantDescs.CD_Byte, "byteValue", MethodTypeDesc.of(ConstantDescs.CD_byte));
-            code.ireturn();
-        } else if (rt == short.class) {
-            code.checkcast(ConstantDescs.CD_Short);
-            code.invokevirtual(ConstantDescs.CD_Short, "shortValue", MethodTypeDesc.of(ConstantDescs.CD_short));
-            code.ireturn();
-        } else if (rt == char.class) {
-            code.checkcast(ConstantDescs.CD_Character);
-            code.invokevirtual(ConstantDescs.CD_Character, "charValue", MethodTypeDesc.of(ConstantDescs.CD_char));
-            code.ireturn();
         } else {
-            throw new AssertionError(rt);
+            var spec = PRIM_SPECS.get(rt);
+            code.checkcast(spec.boxDesc);
+            code.invokevirtual(spec.boxDesc, spec.unboxMethod, spec.unboxMtd);
+            code.return_(spec.kind);
         }
     }
 
-    /** Returns the {@link ClassDesc} descriptor symbol for {@code cls}. */
     private static ClassDesc cd(Class<?> cls) {
-        return ClassDesc.ofDescriptor(cls.descriptorString());
+        return cls.describeConstable().orElseThrow();
     }
 
-    /** Returns the {@link MethodTypeDesc} descriptor symbol for reflective method {@code m}. */
+    private static MethodTypeDesc mtd(Class<?> returnType, Class<?>... paramTypes) {
+        return MethodType.methodType(returnType, paramTypes).describeConstable().orElseThrow();
+    }
+
     private static MethodTypeDesc methodTypeDesc(Method m) {
-        var params = m.getParameterTypes();
-        var paramDescs = new ClassDesc[params.length];
-        for (var i = 0; i < params.length; i++) {
-            paramDescs[i] = cd(params[i]);
-        }
-        return MethodTypeDesc.of(cd(m.getReturnType()), paramDescs);
+        return mtd(m.getReturnType(), m.getParameterTypes());
     }
 }
