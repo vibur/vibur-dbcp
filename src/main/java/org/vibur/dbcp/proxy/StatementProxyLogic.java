@@ -102,9 +102,21 @@ abstract class StatementProxyLogic extends ChildObjectProxyLogic<Connection, Sta
 
     final void recordSqlParam(Object[] params) {
         if (sqlQueryParams == null) {
-            sqlQueryParams = new ArrayList<>();
+            sqlQueryParams = new ArrayList<>(initialParamsCapacity(statement.getSqlQuery()));
         }
         sqlQueryParams.add(params);
+    }
+
+    private static int initialParamsCapacity(String sql) {
+        if (sql == null) {
+            return 2;
+        }
+        var count = 0;
+        var idx = -2;
+        while ((idx = sql.indexOf('?', idx + 2)) >= 0) {
+            count++;
+        }
+        return Math.max(count, 2);
     }
 
     final void beforeExecuteNoSql() {
