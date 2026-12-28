@@ -20,6 +20,7 @@ import org.vibur.dbcp.ViburConfig;
 import org.vibur.objectpool.BasePool;
 
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -30,6 +31,8 @@ import static java.util.Comparator.comparing;
  * @author Simeon Malchev
  */
 public final class ViburUtils {
+
+    private static final Comparator<Object> SQL_PARAM_COMPARATOR = comparing(obj -> ((Object[]) obj)[1].toString());
 
     private ViburUtils() { }
 
@@ -81,7 +84,7 @@ public final class ViburUtils {
 
         if (sqlQueryParams != null && !sqlQueryParams.isEmpty()) {
             var params = sqlQueryParams.toArray();
-            Arrays.sort(params, comparing(obj -> ((Object[]) obj)[1].toString()));
+            Arrays.sort(params, SQL_PARAM_COMPARATOR);
 
             result.append("\n-- Parameters:\n-- ").append(Arrays.deepToString(params));
         }

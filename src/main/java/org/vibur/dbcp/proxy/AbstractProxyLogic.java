@@ -92,7 +92,7 @@ abstract class AbstractProxyLogic<T> {
         onRestrictedAccess();
     }
 
-    final void restrictedEntry(Object proxy, Method method, Object[] args) throws SQLException {
+    final boolean restrictedEntry(Object proxy, Method method, Object[] args) throws SQLException {
         if (closed) {
             throw closedException();
         }
@@ -100,6 +100,7 @@ abstract class AbstractProxyLogic<T> {
             hook.on(proxy, method, args);
         }
         onRestrictedAccess();
+        return onMethodInvocation.length > 0;
     }
 
     void onRestrictedAccess() {

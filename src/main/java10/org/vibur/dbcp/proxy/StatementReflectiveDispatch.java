@@ -68,16 +68,17 @@ final class StatementReflectiveDispatch extends StatementProxyLogic
             return parentProxy();
         }
         if (methodName.startsWith("set")) {
+            var result = targetInvoke(method, args);
             if (logSqlQueryParams && args != null && args.length >= 2) {
                 var params = new Object[args.length + 1];
                 params[0] = methodName.substring(3); // "set".length() == 3
                 System.arraycopy(args, 0, params, 1, args.length);
                 recordSqlParam(params);
             }
-            return targetInvoke(method, args);
+            return result;
         }
         if (methodName.startsWith("execute")) {
-            if (args != null && args.length >= 1) {
+            if (args != null && args.length >= 1 && args[0] instanceof String) {
                 beforeExecuteWithSql((String) args[0]);
             } else {
                 beforeExecuteNoSql();
@@ -95,7 +96,12 @@ final class StatementReflectiveDispatch extends StatementProxyLogic
         }
         if (methodName == "getMoreResults") { // *2
             if (args != null && args.length == 1) {
-                beforeMoreResults((Integer) args[0]);
+                var arg0 = args[0];
+                if (arg0 instanceof Integer || arg0 instanceof Short || arg0 instanceof Byte) {
+                    beforeMoreResults(((Number) arg0).intValue());
+                } else if (arg0 instanceof Character) {
+                    beforeMoreResults((Character) arg0);
+                }
             } else {
                 closeAllResultSets();
             }
@@ -106,6 +112,10 @@ final class StatementReflectiveDispatch extends StatementProxyLogic
         }
         if (methodName == "cancel") {
             beforeCancel();
+            return targetInvoke(method, args);
+        }
+        if (methodName == "clearParameters") {
+            beforeClearParameters();
             return targetInvoke(method, args);
         }
 

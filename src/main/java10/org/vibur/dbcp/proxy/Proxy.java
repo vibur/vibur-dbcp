@@ -16,6 +16,8 @@
 
 package org.vibur.dbcp.proxy;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.vibur.dbcp.ViburConfig;
 import org.vibur.dbcp.pool.ConnHolder;
 import org.vibur.dbcp.pool.PoolOperations;
@@ -39,6 +41,8 @@ import static java.lang.reflect.Proxy.newProxyInstance;
  */
 public final class Proxy {
 
+    private static final Logger logger = LoggerFactory.getLogger(Proxy.class);
+
     private static final ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
 
     private static final Class<?>[] connectionClass = {Connection.class};
@@ -48,11 +52,46 @@ public final class Proxy {
     private static final Class<?>[] metadataClass = {DatabaseMetaData.class};
     private static final Class<?>[] resultSetClass = {ResultSet.class};
 
+    static {
+        logger.debug("Initialized Java 10+ reflective JDBC proxy dispatch");
+    }
+
     private Proxy() { }
 
     public static Connection newProxyConnection(ConnHolder connHolder, PoolOperations poolOperations, ViburConfig config) {
         var handler = new ConnectionReflectiveDispatch(connHolder, poolOperations, config); // connHolder is never null
         return (Connection) newProxyInstance(classLoader, connectionClass, handler);
+    }
+
+    public static boolean invalidate(Connection connection) {
+        if (connection != null && java.lang.reflect.Proxy.isProxyClass(connection.getClass())) {
+            var ih = java.lang.reflect.Proxy.getInvocationHandler(connection);
+            if (ih instanceof ConnectionProxyLogic) {
+                ((ConnectionProxyLogic) ih).invalidate();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static ConnectionProxyLogic getConnectionLogic(Connection proxy) {
+        if (proxy != null && java.lang.reflect.Proxy.isProxyClass(proxy.getClass())) {
+            var ih = java.lang.reflect.Proxy.getInvocationHandler(proxy);
+            if (ih instanceof ConnectionProxyLogic) {
+                return (ConnectionProxyLogic) ih;
+            }
+        }
+        throw new IllegalArgumentException("Expected Vibur Connection proxy, got: " + proxy);
+    }
+
+    static StatementProxyLogic getStatementLogic(Statement proxy) {
+        if (proxy != null && java.lang.reflect.Proxy.isProxyClass(proxy.getClass())) {
+            var ih = java.lang.reflect.Proxy.getInvocationHandler(proxy);
+            if (ih instanceof StatementProxyLogic) {
+                return (StatementProxyLogic) ih;
+            }
+        }
+        throw new IllegalArgumentException("Expected Vibur Statement proxy, got: " + proxy);
     }
 
     static Statement newProxyStatement(StatementHolder rawStatement, Connection connProxy,

@@ -19,13 +19,12 @@ package org.vibur.dbcp.proxy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.vibur.dbcp.ViburConfig;
-import org.vibur.dbcp.ViburDBCPDataSource.ConnectionInvalidator;
 import org.vibur.dbcp.pool.ConnHolder;
 import org.vibur.dbcp.pool.PoolOperations;
 import org.vibur.dbcp.stcache.StatementCache;
 import org.vibur.dbcp.stcache.StatementHolder;
 import org.vibur.dbcp.stcache.StatementMethod;
-import org.vibur.dbcp.stcache.StatementMethod.StatementCreator;
+import org.vibur.dbcp.stcache.StatementMethod.ProxyStatementCreator;
 
 import java.lang.reflect.Method;
 import java.sql.CallableStatement;
@@ -36,6 +35,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.concurrent.Executor;
 
+import static org.vibur.dbcp.proxy.Proxy.getConnectionLogic;
 import static org.vibur.dbcp.proxy.Proxy.newProxyCallableStatement;
 import static org.vibur.dbcp.proxy.Proxy.newProxyDatabaseMetaData;
 import static org.vibur.dbcp.proxy.Proxy.newProxyPreparedStatement;
@@ -48,11 +48,14 @@ import static org.vibur.dbcp.util.ViburUtils.getPoolName;
  * @author Simeon Malchev
  */
 abstract class ConnectionProxyLogic extends AbstractProxyLogic<Connection>
-        implements ParentConnection, ConnectionInvalidator, StatementCreator {
+        implements ParentConnection {
 
     private static final Logger logger = LoggerFactory.getLogger(ConnectionProxyLogic.class);
 
     private static final SQLException[] NO_EXCEPTIONS = {};
+
+    private static final ProxyStatementCreator STATEMENT_CREATOR =
+            (proxy, method, args) -> getConnectionLogic(proxy).newStatement(method, args);
 
     private final ConnHolder connHolder;
     private final PoolOperations poolOperations;
@@ -138,16 +141,18 @@ abstract class ConnectionProxyLogic extends AbstractProxyLogic<Connection>
     }
 
     final PreparedStatement prepareCachedStatement(Connection connProxy, Method method, Object[] args) throws SQLException {
-        return newProxyPreparedStatement(takeCachedStatement(method, args), connProxy, config, this);
+        return newProxyPreparedStatement(takeCachedStatement(connProxy, method, args), connProxy, config, this);
     }
 
     final CallableStatement prepareCachedCall(Connection connProxy, Method method, Object[] args) throws SQLException {
-        return newProxyCallableStatement(takeCachedStatement(method, args), connProxy, config, this);
+        return newProxyCallableStatement(takeCachedStatement(connProxy, method, args), connProxy, config, this);
     }
 
-    private StatementHolder takeCachedStatement(Method method, Object[] args) throws SQLException {
-        return statementCache.take(new StatementMethod(target, this, method, args));
+    private StatementHolder takeCachedStatement(Connection connProxy, Method method, Object[] args) throws SQLException {
+        return statementCache.take(new StatementMethod(target, connProxy, STATEMENT_CREATOR, method, args));
     }
+
+    abstract PreparedStatement newStatement(Method method, Object[] args) throws SQLException;
 
     final DatabaseMetaData wrapDatabaseMetaData(Connection connProxy, DatabaseMetaData raw) {
         return newProxyDatabaseMetaData(raw, connProxy, config, this);
@@ -200,10 +205,9 @@ abstract class ConnectionProxyLogic extends AbstractProxyLogic<Connection>
         }
     }
 
-    //////// The ConnectionInvalidator implementation: ////////
+    //////// Connection invalidation: ////////
 
-    @Override
-    public final void invalidate() {
+    final void invalidate() {
         if (markClosed()) {
             poolOperations.restore(connHolder, false, getExceptions());
         }

@@ -95,8 +95,9 @@ public abstract class DefaultHook {
 
         @Override
         public void on(Connection rawConnection, long takenNanos) {
+            var threshold = config.getLogConnectionLongerThanMs();
             var takenMillis = takenNanos * 1e-6;
-            if (takenMillis < config.getLogConnectionLongerThanMs()) {
+            if (threshold < 0 || takenMillis < threshold) {
                 return;
             }
 
@@ -185,16 +186,25 @@ public abstract class DefaultHook {
 
         private void logQueryExecution(String sqlQuery, List<Object[]> sqlQueryParams, long takenNanos, SQLException sqlException) {
             var takenMillis = takenNanos * 1e-6;
+            var threshold = config.getLogQueryExecutionLongerThanMs();
             var collectQueryStatistics = config.getCollectQueryStatistics();
-            var queryStatistics = config.getQueryStatistics();
-            var queriesCount = queryStatistics.getQueriesCount();
-            var logTime = takenMillis >= config.getLogQueryExecutionLongerThanMs() && logger.isWarnEnabled();
+            var logTime = threshold >= 0 && takenMillis >= threshold && logger.isWarnEnabled();
             var logException = sqlException != null && logger.isDebugEnabled();
-            var collectStatistics = collectQueryStatistics >= 0 && logger.isInfoEnabled();
-            var logStatistics = collectStatistics && collectQueryStatistics > 0 && queriesCount > 0
-                    && queriesCount % collectQueryStatistics == 0;
+            var collectStatistics = collectQueryStatistics >= 0;
             if (!logTime && !logException && !collectStatistics) {
                 return;
+            }
+
+            var logStatistics = false;
+            QueryStatistics queryStatistics = null;
+            if (collectStatistics) {
+                queryStatistics = config.getQueryStatistics();
+                if (sqlException != null) {
+                    queryStatistics.incrementExceptions();
+                }
+                var queriesCount = queryStatistics.recordExecution(takenNanos);
+                logStatistics = collectQueryStatistics > 0 && queriesCount % collectQueryStatistics == 0
+                        && logger.isInfoEnabled();
             }
 
             if (logException || logTime || logStatistics) {
@@ -220,19 +230,12 @@ public abstract class DefaultHook {
                     }
                 }
             }
-
-            if (collectStatistics) {
-                queryStatistics.accept(takenNanos);
-                if (sqlException != null) {
-                    queryStatistics.incrementExceptions();
-                }
-            }
         }
 
         @Override
         boolean isEnabled() {
             return (config.getLogQueryExecutionLongerThanMs() >= 0 && logger.isWarnEnabled())
-                    || (config.getCollectQueryStatistics() >= 0 && logger.isInfoEnabled());
+                    || config.getCollectQueryStatistics() >= 0;
         }
     }
 
@@ -243,7 +246,8 @@ public abstract class DefaultHook {
 
         @Override
         public void on(String sqlQuery, List<Object[]> sqlQueryParams, long resultSetSize, long resultSetNanoTime) {
-            if (config.getLogLargeResultSet() > resultSetSize) {
+            var threshold = config.getLogLargeResultSet();
+            if (threshold < 0 || threshold > resultSetSize) {
                 return;
             }
 

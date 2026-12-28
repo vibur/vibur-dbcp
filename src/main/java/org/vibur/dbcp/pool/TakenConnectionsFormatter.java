@@ -19,6 +19,7 @@ package org.vibur.dbcp.pool;
 import org.vibur.dbcp.ViburConfig;
 
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -45,6 +46,9 @@ public interface TakenConnectionsFormatter {
 
     class Default implements TakenConnectionsFormatter {
 
+        private static final Comparator<TakenConnection> TAKEN_NANO_TIME_COMPARATOR =
+                comparingLong(TakenConnection::getTakenNanoTime);
+
         private final ViburConfig config;
 
         public Default(ViburConfig config) {
@@ -58,7 +62,7 @@ public interface TakenConnectionsFormatter {
             }
 
             // sort the thread holding connection for the longest time on top
-            Arrays.sort(takenConns, comparingLong(TakenConnection::getTakenNanoTime));
+            Arrays.sort(takenConns, TAKEN_NANO_TIME_COMPARATOR);
 
             var currentNanoTime = System.nanoTime();
             var builder = new StringBuilder(takenConns.length * 8192);

@@ -33,6 +33,7 @@ import java.util.Deque;
 import java.util.List;
 
 import static java.util.Collections.emptyList;
+import static org.vibur.dbcp.proxy.Proxy.getStatementLogic;
 import static org.vibur.dbcp.proxy.Proxy.newProxyResultSet;
 import static org.vibur.dbcp.util.JdbcUtils.quietClose;
 
@@ -42,8 +43,11 @@ import static org.vibur.dbcp.util.JdbcUtils.quietClose;
  *
  * @author Simeon Malchev
  */
-abstract class StatementProxyLogic extends ChildObjectProxyLogic<Connection, Statement>
-        implements Hook.StatementProceedingPoint {
+abstract class StatementProxyLogic extends ChildObjectProxyLogic<Connection, Statement> {
+
+    private static final Hook.StatementProceedingPoint PROCEEDING_POINT =
+            (proxy, method, args, sqlQuery, sqlQueryParams, proceed) ->
+                    getStatementLogic(proxy).proceedExecution(proxy, method, args, sqlQuery, sqlQueryParams);
 
     private final StatementHolder statement;
     private final StatementCache statementCache; // always null for plain JDBC Statements
@@ -52,10 +56,10 @@ abstract class StatementProxyLogic extends ChildObjectProxyLogic<Connection, Sta
     private Deque<ResultSet> restResultSets = null;
 
     private final Hook.StatementExecution[] executionHooks;
-    private final Hook.StatementExecution firstHook;
     private int hookIdx = 0;
 
     private List<Object[]> sqlQueryParams = null;
+    private boolean resetParams = false;
     final boolean logSqlQueryParams;
     final boolean hasExecutionHooks;
 
@@ -68,7 +72,6 @@ abstract class StatementProxyLogic extends ChildObjectProxyLogic<Connection, Sta
         var invocationHooksAccessor = (InvocationHooksAccessor) config.getInvocationHooks();
         this.executionHooks = invocationHooksAccessor.onStatementExecution();
         this.hasExecutionHooks = executionHooks.length > 0;
-        this.firstHook = hasExecutionHooks ? executionHooks[0] : this;
         this.logSqlQueryParams = config.isIncludeQueryParameters() &&
                 (hasExecutionHooks || invocationHooksAccessor.onResultSetRetrieval().length > 0);
     }
@@ -101,10 +104,28 @@ abstract class StatementProxyLogic extends ChildObjectProxyLogic<Connection, Sta
     }
 
     final void recordSqlParam(Object[] params) {
+        if (resetParams) {
+            clearOrDetachSqlParams();
+        }
         if (sqlQueryParams == null) {
             sqlQueryParams = new ArrayList<>(initialParamsCapacity(statement.getSqlQuery()));
         }
         sqlQueryParams.add(params);
+    }
+
+    final void beforeClearParameters() {
+        clearOrDetachSqlParams();
+    }
+
+    private void clearOrDetachSqlParams() {
+        resetParams = false;
+        if (sqlQueryParams != null) {
+            if (firstResultSet != null) {
+                sqlQueryParams = null; // preserve parameters captured by open ResultSet(s) for ResultSetRetrieval hooks
+            } else {
+                sqlQueryParams.clear();
+            }
+        }
     }
 
     private static int initialParamsCapacity(String sql) {
@@ -121,10 +142,16 @@ abstract class StatementProxyLogic extends ChildObjectProxyLogic<Connection, Sta
 
     final void beforeExecuteNoSql() {
         closeAllResultSets();
+        if (resetParams) {
+            clearOrDetachSqlParams();
+        }
     }
 
     final void beforeExecuteWithSql(String sql) {
         closeAllResultSets();
+        if (resetParams) {
+            clearOrDetachSqlParams();
+        }
         if (statement.getSqlQuery() == null) {
             statement.setSqlQuery(sql);
         }
@@ -141,32 +168,23 @@ abstract class StatementProxyLogic extends ChildObjectProxyLogic<Connection, Sta
     }
 
     final void prepareForNextExecution() {
-        if (sqlQueryParams != null) {
-            if (firstResultSet != null) {
-                sqlQueryParams = null; // preserve parameters captured by open ResultSet(s) for ResultSetRetrieval hooks
-            } else {
-                sqlQueryParams.clear();
-            }
-        }
+        resetParams = true;
         hookIdx = 0;
     }
 
     final Object executeWithHooks(Statement stmtProxy, Method method, Object[] args) throws SQLException {
         try {
-            return firstHook.on(stmtProxy, method, args, statement.getSqlQuery(), effectiveSqlQueryParams(), this);
+            return executionHooks[0].on(stmtProxy, method, args, statement.getSqlQuery(), effectiveSqlQueryParams(), PROCEEDING_POINT);
         } finally {
             prepareForNextExecution();
         }
     }
 
-    //////// The StatementProceedingPoint implementation: ////////
-
-    @Override
     @SuppressWarnings("StringEquality")
-    public final Object on(Statement proxy, Method method, Object[] args, String sqlQuery, List<Object[]> sqlQueryParams,
-                           StatementProceedingPoint proceed) throws SQLException {
+    private Object proceedExecution(Statement proxy, Method method, Object[] args,
+                                    String sqlQuery, List<Object[]> sqlQueryParams) throws SQLException {
         if (++hookIdx < executionHooks.length) {
-            return executionHooks[hookIdx].on(proxy, method, args, sqlQuery, sqlQueryParams, this);
+            return executionHooks[hookIdx].on(proxy, method, args, sqlQuery, sqlQueryParams, PROCEEDING_POINT);
         }
 
         getParentConnection().onStatementExecution();

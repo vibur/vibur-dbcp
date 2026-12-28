@@ -21,6 +21,12 @@ import org.apache.log4j.Level;
 import org.apache.log4j.Logger;
 import org.apache.log4j.spi.LoggingEvent;
 import org.junit.jupiter.api.Test;
+import org.vibur.dbcp.ViburDBCPDataSource.ConnectionInvalidator;
+import org.vibur.dbcp.pool.Hook;
+import org.vibur.dbcp.stcache.ConcurrentStatementCache;
+import org.vibur.dbcp.stcache.StatementMethod;
+import org.vibur.dbcp.stcache.StatementMethod.ProxyStatementCreator;
+import org.vibur.dbcp.stcache.StatementMethod.StatementCreator;
 import org.vibur.dbcp.util.SimpleDataSource;
 
 import java.lang.reflect.Modifier;
@@ -708,6 +714,279 @@ public class MultiReleaseProxyTest extends AbstractDataSourceTest {
             verify(rawConn, times(2)).prepareStatement("S1");
         } finally {
             ds.close();
+        }
+    }
+
+    @Test
+    public void testMethodInvocationHookArgumentMutationPropagatesToDriverAndParams() throws SQLException {
+        var ds = createDataSourceNotStarted();
+        var capturedParams = new AtomicReference<List<Object[]>>();
+
+        ds.getInvocationHooks().addOnMethodInvocation((proxy, method, args) -> {
+            if (args == null) {
+                return;
+            }
+            switch (method.getName()) {
+                case "setInt":
+                    if (Integer.valueOf(7).equals(args[1])) {
+                        args[1] = 42;
+                    }
+                    break;
+                case "setLong":
+                    if (Long.valueOf(100L).equals(args[1])) {
+                        args[1] = 999_999_999_999L;
+                    }
+                    break;
+                case "setDouble":
+                    if (Double.valueOf(1.5d).equals(args[1])) {
+                        args[1] = 3.25d;
+                    }
+                    break;
+                case "setBoolean":
+                    if (Boolean.FALSE.equals(args[1])) {
+                        args[1] = true;
+                    }
+                    break;
+                case "setString":
+                    if ("orig".equals(args[1])) {
+                        args[1] = "mutated";
+                    }
+                    break;
+                case "executeQuery":
+                    if (args.length == 1 && "SELECT_PLACEHOLDER".equals(args[0])) {
+                        args[0] = "SELECT id, big_val, dbl_val, flag, label FROM mr_hook_mut";
+                    }
+                    break;
+                default:
+                    break;
+            }
+        });
+        ds.getInvocationHooks().addOnResultSetRetrieval((sql, params, size, nanos) ->
+                capturedParams.set(params != null ? new ArrayList<>(params) : null));
+        ds.start();
+
+        try (var conn = ds.getConnection()) {
+            try (var stmt = conn.createStatement()) {
+                stmt.execute("DROP TABLE mr_hook_mut IF EXISTS");
+                stmt.execute("CREATE TABLE mr_hook_mut (id INT PRIMARY KEY, big_val BIGINT, dbl_val DOUBLE, flag BOOLEAN, label VARCHAR(32))");
+            }
+
+            try (var pstmt = conn.prepareStatement("INSERT INTO mr_hook_mut VALUES (?, ?, ?, ?, ?)")) {
+                pstmt.setInt(1, 7);
+                pstmt.setLong(2, 100L);
+                pstmt.setDouble(3, 1.5d);
+                pstmt.setBoolean(4, false);
+                pstmt.setString(5, "orig");
+                assertEquals(1, pstmt.executeUpdate());
+            }
+
+            try (var stmt = conn.createStatement();
+                 var rs = stmt.executeQuery("SELECT_PLACEHOLDER")) {
+                assertTrue(rs.next());
+                assertEquals(42, rs.getInt(1));
+                assertEquals(999_999_999_999L, rs.getLong(2));
+                assertEquals(3.25d, rs.getDouble(3));
+                assertTrue(rs.getBoolean(4));
+                assertEquals("mutated", rs.getString(5));
+                assertFalse(rs.next());
+            }
+
+            try (var pstmt = conn.prepareStatement("SELECT label FROM mr_hook_mut WHERE id = ?")) {
+                pstmt.setInt(1, 7); // mutated to 42 by hook
+                try (var rs = pstmt.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals("mutated", rs.getString(1));
+                }
+            }
+        }
+
+        var recorded = capturedParams.get();
+        assertNotNull(recorded);
+        assertEquals(1, recorded.size());
+        assertArrayEquals(new Object[]{"Int", 1, 42}, recorded.get(0));
+    }
+
+    @Test
+    public void testInternalInterfacesAreNotExposedOnProxiesAndSeverConnectionWorks() throws Exception {
+        var ds = createDataSourceNotStarted();
+        ds.setPoolInitialSize(1);
+        ds.setPoolMaxSize(1);
+        ds.setStatementCacheMaxSize(10);
+        ds.getInvocationHooks().addOnStatementExecution((p, m, a, sql, params, proceed) ->
+                proceed.on(p, m, a, sql, params, proceed));
+        ds.start();
+
+        var conn = ds.getConnection();
+        try (var stmt = conn.createStatement();
+             var pstmt = conn.prepareStatement("select * from actor where first_name = ?");
+             var cstmt = conn.prepareCall("select * from actor where first_name = ?")) {
+            pstmt.setString(1, "CHRISTIAN");
+            var meta = conn.getMetaData();
+            try (var rs = pstmt.executeQuery()) {
+                for (Object proxy : Arrays.asList(conn, stmt, pstmt, cstmt, meta, rs)) {
+                    assertFalse(proxy instanceof StatementCreator);
+                    assertFalse(proxy instanceof ProxyStatementCreator);
+                    assertFalse(proxy instanceof Hook.StatementProceedingPoint);
+                    assertFalse(proxy instanceof Hook.StatementExecution);
+                    assertFalse(proxy instanceof Hook);
+                    assertFalse(proxy instanceof ConnectionInvalidator);
+                }
+
+                assertArrayEquals(new Class<?>[]{Connection.class}, conn.getClass().getInterfaces());
+                assertArrayEquals(new Class<?>[]{Statement.class}, stmt.getClass().getInterfaces());
+                assertArrayEquals(new Class<?>[]{PreparedStatement.class}, pstmt.getClass().getInterfaces());
+                assertArrayEquals(new Class<?>[]{CallableStatement.class}, cstmt.getClass().getInterfaces());
+                assertArrayEquals(new Class<?>[]{DatabaseMetaData.class}, meta.getClass().getInterfaces());
+                assertArrayEquals(new Class<?>[]{ResultSet.class}, rs.getClass().getInterfaces());
+            }
+        }
+
+        ds.severConnection(conn);
+        assertTrue(conn.isClosed());
+        assertEquals(0, ds.getPool().remainingCreated());
+
+        // Verify 27.0 binary-compatible StatementMethod 4-arg constructor and StatementCreator signature:
+        var rawConn = mock(Connection.class);
+        var rawPs = mock(PreparedStatement.class);
+        var prepMethod = Connection.class.getMethod("prepareStatement", String.class);
+        StatementCreator legacyCreator = (method, args) -> rawPs;
+        var legacyKey = new StatementMethod(rawConn, legacyCreator, prepMethod, new Object[]{"SELECT 1"});
+        var cache = new ConcurrentStatementCache(4);
+        try {
+            var holder = cache.take(legacyKey);
+            assertSame(rawPs, holder.rawStatement());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    public void testMethodInvocationHookPrimitiveWideningAndNarrowingRejection() throws SQLException {
+        var replacementRef = new AtomicReference<Object>();
+        var execParamsRef = new AtomicReference<List<Object[]>>();
+        var ds = createDataSourceNotStarted();
+        ds.getInvocationHooks().addOnMethodInvocation((proxy, method, args) -> {
+            var n = method.getName();
+            if (args != null && args.length == 2 && (n.equals("setInt") || n.equals("setLong")
+                    || n.equals("setDouble") || n.equals("setByte") || n.equals("setString"))) {
+                args[1] = replacementRef.get();
+            }
+        });
+        ds.getInvocationHooks().addOnStatementExecution((p, m, a, sql, params, proceed) -> {
+            execParamsRef.set(params != null ? new ArrayList<>(params) : null);
+            return proceed.on(p, m, a, sql, params, proceed);
+        });
+        ds.start();
+
+        try (var conn = ds.getConnection()) {
+            try (var stmt = conn.createStatement()) {
+                stmt.execute("DROP TABLE mr_widen_test IF EXISTS");
+                stmt.execute("CREATE TABLE mr_widen_test (i INT, l BIGINT, d DOUBLE, b TINYINT, s VARCHAR(16))");
+            }
+
+            try (var pstmt = conn.prepareStatement("INSERT INTO mr_widen_test VALUES (?, ?, ?, ?, ?)")) {
+                // Valid JLS §5.1.2 primitive widenings + exact types:
+                replacementRef.set((short) 42); // short -> int
+                pstmt.setInt(1, 0);
+
+                replacementRef.set(42); // int -> long
+                pstmt.setLong(2, 0L);
+
+                replacementRef.set(42); // int -> double
+                pstmt.setDouble(3, 0.0d);
+
+                replacementRef.set((byte) 7); // byte -> byte
+                pstmt.setByte(4, (byte) 0);
+
+                replacementRef.set("ok");
+                pstmt.setString(5, "");
+                assertEquals(1, pstmt.executeUpdate());
+
+                // Narrowing / null / incompatible reference replacements must throw IllegalArgumentException
+                // and must NOT be recorded in sqlQueryParams when followed by a valid retry:
+                replacementRef.set(8.75d);
+                assertThrows(IllegalArgumentException.class, () -> pstmt.setInt(1, 7));
+
+                replacementRef.set(4294967297L);
+                assertThrows(IllegalArgumentException.class, () -> pstmt.setInt(1, 7));
+
+                replacementRef.set(257);
+                assertThrows(IllegalArgumentException.class, () -> pstmt.setByte(4, (byte) 1));
+
+                replacementRef.set(null);
+                assertThrows(IllegalArgumentException.class, () -> pstmt.setInt(1, 7));
+
+                replacementRef.set(123);
+                assertThrows(IllegalArgumentException.class, () -> pstmt.setString(5, "x"));
+
+                // Retry with valid values — only the valid retry values should appear in execParamsRef:
+                replacementRef.set(42);
+                pstmt.setInt(1, 7);
+                pstmt.setLong(2, 0L);
+                pstmt.setDouble(3, 0.0d);
+                replacementRef.set((byte) 9);
+                pstmt.setByte(4, (byte) 0);
+                replacementRef.set("retry");
+                pstmt.setString(5, "");
+                assertEquals(1, pstmt.executeUpdate());
+
+                var recordedRetryParams = execParamsRef.get();
+                assertNotNull(recordedRetryParams);
+                assertEquals(5, recordedRetryParams.size());
+                assertArrayEquals(new Object[]{"Int", 1, 42}, recordedRetryParams.get(0));
+            }
+
+            try (var stmt = conn.createStatement();
+                 var rs = stmt.executeQuery("SELECT i, l, d, b, s FROM mr_widen_test ORDER BY b")) {
+                assertTrue(rs.next());
+                assertEquals(42, rs.getInt(1));
+                assertEquals(42L, rs.getLong(2));
+                assertEquals(42.0d, rs.getDouble(3));
+                assertEquals((byte) 7, rs.getByte(4));
+                assertEquals("ok", rs.getString(5));
+            }
+        }
+    }
+
+    @Test
+    public void testExecuteFollowedByGetResultSetPreservesSqlQueryParams() throws SQLException {
+        var ds = createDataSourceNotStarted();
+        var capturedParams = new AtomicReference<List<Object[]>>();
+        ds.getInvocationHooks().addOnResultSetRetrieval((sql, params, size, nanos) ->
+                capturedParams.set(params != null ? new ArrayList<>(params) : null));
+        ds.start();
+
+        var sql = "select actor_id from actor where first_name = ? and actor_id > ?";
+        try (var conn = ds.getConnection();
+             var pstmt = conn.prepareStatement(sql)) {
+
+            // 1. execute() -> getResultSet() preserves captured parameters until ResultSet.close():
+            pstmt.setString(1, "CHRISTIAN");
+            pstmt.setInt(2, 0);
+            assertTrue(pstmt.execute());
+            try (var rs = pstmt.getResultSet()) {
+                assertTrue(rs.next());
+            }
+
+            var firstParams = capturedParams.get();
+            assertNotNull(firstParams);
+            assertEquals(2, firstParams.size());
+            assertArrayEquals(new Object[]{"String", 1, "CHRISTIAN"}, firstParams.get(0));
+            assertArrayEquals(new Object[]{"Int", 2, 0}, firstParams.get(1));
+
+            // 2. Subsequent execution on the same statement replaces parameters cleanly without leaking old ones:
+            pstmt.setString(1, "PENELOPE");
+            pstmt.setInt(2, 10);
+            assertTrue(pstmt.execute());
+            try (var rs = pstmt.getResultSet()) {
+                rs.next();
+            }
+
+            var secondParams = capturedParams.get();
+            assertNotNull(secondParams);
+            assertEquals(2, secondParams.size());
+            assertArrayEquals(new Object[]{"String", 1, "PENELOPE"}, secondParams.get(0));
+            assertArrayEquals(new Object[]{"Int", 2, 10}, secondParams.get(1));
         }
     }
 }

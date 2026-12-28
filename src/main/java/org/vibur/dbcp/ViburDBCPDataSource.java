@@ -24,6 +24,7 @@ import org.vibur.dbcp.pool.PoolOperations;
 import org.vibur.dbcp.pool.TakenConnection;
 import org.vibur.dbcp.pool.TakenConnectionsFormatter;
 import org.vibur.dbcp.pool.ViburListener;
+import org.vibur.dbcp.proxy.Proxy;
 import org.vibur.dbcp.stcache.ConcurrentStatementCache;
 import org.vibur.objectpool.ConcurrentPool;
 import org.vibur.objectpool.util.ThreadedPoolReducer;
@@ -32,7 +33,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
 import java.lang.reflect.Field;
-import java.lang.reflect.Proxy;
 import java.net.URL;
 import java.sql.Connection;
 import java.sql.Driver;
@@ -491,18 +491,9 @@ public class ViburDBCPDataSource extends ViburConfig implements ViburDataSource 
 
     @Override
     public void severConnection(Connection connection) throws SQLException {
-        if (connection instanceof ConnectionInvalidator) {
-            ((ConnectionInvalidator) connection).invalidate();
-            return;
+        if (!Proxy.invalidate(connection)) {
+            connection.close();
         }
-        if (Proxy.isProxyClass(connection.getClass())) {
-            var ih = Proxy.getInvocationHandler(connection);
-            if (ih instanceof ConnectionInvalidator) {
-                ((ConnectionInvalidator) ih).invalidate();
-                return;
-            }
-        }
-        connection.close();
     }
 
     private State validatePoolState(boolean allowConnectionAfterTermination) throws SQLException {

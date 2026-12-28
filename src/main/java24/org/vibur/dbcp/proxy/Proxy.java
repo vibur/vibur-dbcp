@@ -16,6 +16,8 @@
 
 package org.vibur.dbcp.proxy;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.vibur.dbcp.ViburConfig;
 import org.vibur.dbcp.ViburDBCPException;
 import org.vibur.dbcp.pool.ConnHolder;
@@ -46,6 +48,14 @@ import static org.vibur.dbcp.proxy.JdbcBytecodeDispatch.NEW_STATEMENT;
  */
 public final class Proxy {
 
+    private static final Logger logger = LoggerFactory.getLogger(Proxy.class);
+
+    static {
+        if (NEW_CONNECTION != null) { // cause JdbcBytecodeDispatch to initialize
+            logger.debug("Initialized Java 24+ bytecode JDBC proxy dispatch");
+        }
+    }
+
     private Proxy() { }
 
     public static Connection newProxyConnection(ConnHolder connHolder, PoolOperations poolOperations, ViburConfig config) {
@@ -56,6 +66,28 @@ public final class Proxy {
         } catch (Throwable t) {
             throw new ViburDBCPException(t);
         }
+    }
+
+    public static boolean invalidate(Connection connection) {
+        if (connection instanceof ConnectionProxyLogic) {
+            ((ConnectionProxyLogic) connection).invalidate();
+            return true;
+        }
+        return false;
+    }
+
+    static ConnectionProxyLogic getConnectionLogic(Connection proxy) {
+        if (proxy instanceof ConnectionProxyLogic logic) {
+            return logic;
+        }
+        throw new IllegalArgumentException("Expected Vibur Connection proxy, got: " + proxy);
+    }
+
+    static StatementProxyLogic getStatementLogic(Statement proxy) {
+        if (proxy instanceof StatementProxyLogic logic) {
+            return logic;
+        }
+        throw new IllegalArgumentException("Expected Vibur Statement proxy, got: " + proxy);
     }
 
     static Statement newProxyStatement(StatementHolder rawStatement, Connection connProxy,

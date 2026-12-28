@@ -41,8 +41,18 @@ public class StatementMethod {
         PreparedStatement newStatement(Method method, Object[] args) throws SQLException;
     }
 
+    public interface ProxyStatementCreator extends StatementCreator { // for internal use only
+        PreparedStatement newStatement(Connection proxy, Method method, Object[] args) throws SQLException;
+
+        @Override
+        default PreparedStatement newStatement(Method method, Object[] args) throws SQLException {
+            throw new UnsupportedOperationException();
+        }
+    }
+
     private final StatementCreator statementCreator;
     private final Connection rawConnection; // the underlying raw JDBC Connection
+    private Connection connProxy; // cleared once newStatement() runs so cached keys don't retain short-lived proxies
     private final Method method; // the invoked prepareStatement(...) or prepareCall(...) method
     private final Object[] args; // the invoked method args
 
@@ -52,6 +62,20 @@ public class StatementMethod {
         assert args != null && args.length >= 1;
         this.statementCreator = statementCreator;
         this.rawConnection = rawConnection;
+        this.connProxy = null;
+        this.method = method;
+        this.args = args;
+    }
+
+    public StatementMethod(Connection rawConnection, Connection connProxy, ProxyStatementCreator statementCreator,
+                           Method method, Object[] args) {
+        assert connProxy != null;
+        assert statementCreator != null;
+        assert method != null;
+        assert args != null && args.length >= 1;
+        this.statementCreator = statementCreator;
+        this.rawConnection = rawConnection;
+        this.connProxy = connProxy;
         this.method = method;
         this.args = args;
     }
@@ -61,6 +85,11 @@ public class StatementMethod {
     }
 
     PreparedStatement newStatement() throws SQLException {
+        if (statementCreator instanceof ProxyStatementCreator) {
+            var proxy = connProxy;
+            connProxy = null;
+            return ((ProxyStatementCreator) statementCreator).newStatement(proxy, method, args);
+        }
         return statementCreator.newStatement(method, args);
     }
 

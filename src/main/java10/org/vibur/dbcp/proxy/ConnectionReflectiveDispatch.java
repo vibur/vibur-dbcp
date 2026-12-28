@@ -101,7 +101,7 @@ final class ConnectionReflectiveDispatch extends ConnectionProxyLogic
     }
 
     @Override
-    public PreparedStatement newStatement(Method method, Object[] args) throws SQLException {
+    PreparedStatement newStatement(Method method, Object[] args) throws SQLException {
         var methodName = method.getName();
         if (methodName != "prepareStatement" && methodName != "prepareCall") {
             throw new ViburDBCPException("Unexpected method passed to newStatement() " + method);
