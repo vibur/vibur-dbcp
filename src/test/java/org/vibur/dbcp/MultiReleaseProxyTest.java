@@ -43,6 +43,9 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -59,6 +62,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -673,16 +677,20 @@ public class MultiReleaseProxyTest extends AbstractDataSourceTest {
         ds.setStatementCacheMaxSize(20);
         ds.start();
 
-        var colIdx = new int[]{1};
-        var colNames = new String[]{"id"};
-
         try (var conn = ds.getConnection()) {
-            // Execute twice for each of the 6 prepareStatement + 3 prepareCall overloads (miss then cache hit):
+            // Execute twice for each of the 6 prepareStatement + 3 prepareCall overloads (miss then cache hit),
+            // allocating fresh int[] / String[] instances on each pass and mutating them after prepareStatement
+            // to verify deep value equality and defensive array isolation in StatementMethod:
             for (var pass = 0; pass < 2; pass++) {
+                var colIdx = new int[]{1};
+                var colNames = new String[]{"id"};
+
                 conn.prepareStatement("S1").close();
                 conn.prepareStatement("S2", Statement.RETURN_GENERATED_KEYS).close();
                 conn.prepareStatement("S3", colIdx).close();
                 conn.prepareStatement("S4", colNames).close();
+                colIdx[0] = 99;
+                colNames[0] = "mutated";
                 conn.prepareStatement("S5", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY).close();
                 conn.prepareStatement("S6", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY,
                         ResultSet.HOLD_CURSORS_OVER_COMMIT).close();
@@ -695,8 +703,8 @@ public class MultiReleaseProxyTest extends AbstractDataSourceTest {
 
             verify(rawConn, times(1)).prepareStatement("S1");
             verify(rawConn, times(1)).prepareStatement("S2", Statement.RETURN_GENERATED_KEYS);
-            verify(rawConn, times(1)).prepareStatement("S3", colIdx);
-            verify(rawConn, times(1)).prepareStatement("S4", colNames);
+            verify(rawConn, times(1)).prepareStatement(anyString(), any(int[].class));
+            verify(rawConn, times(1)).prepareStatement(anyString(), any(String[].class));
             verify(rawConn, times(1)).prepareStatement("S5", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
             verify(rawConn, times(1)).prepareStatement("S6", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY,
                     ResultSet.HOLD_CURSORS_OVER_COMMIT);
@@ -987,6 +995,378 @@ public class MultiReleaseProxyTest extends AbstractDataSourceTest {
             assertEquals(2, secondParams.size());
             assertArrayEquals(new Object[]{"String", 1, "PENELOPE"}, secondParams.get(0));
             assertArrayEquals(new Object[]{"Int", 2, 10}, secondParams.get(1));
+        }
+    }
+
+    @Test
+    public void testResultSetRetrievalNanoTimeAcrossFullEarlyAndEmptyIterations() throws SQLException {
+        var ds = createDataSourceNotStarted();
+        var capturedSize = new AtomicLong(-1);
+        var capturedNanos = new AtomicLong(-1);
+        ds.getInvocationHooks().addOnResultSetRetrieval((sql, params, size, nanos) -> {
+            capturedSize.set(size);
+            capturedNanos.set(nanos);
+        });
+        ds.start();
+
+        var threeRowsSql = "select actor_id from actor where first_name = 'CHRISTIAN'";
+        var emptySql = "select actor_id from actor where first_name = '__NO_SUCH_ACTOR__'";
+        try (var conn = ds.getConnection();
+             var stmt = conn.createStatement()) {
+
+            // 1. Full iteration through EOF (3 rows + terminal false next()):
+            try (var rs = stmt.executeQuery(threeRowsSql)) {
+                while (rs.next()) {
+                    assertTrue(rs.getInt(1) > 0);
+                }
+            }
+            assertEquals(3L, capturedSize.get());
+            assertTrue(capturedNanos.get() > 0L);
+
+            // 2. Early close after retrieving 2 rows without reaching EOF:
+            try (var rs = stmt.executeQuery(threeRowsSql)) {
+                assertTrue(rs.next());
+                assertTrue(rs.next());
+            }
+            assertEquals(2L, capturedSize.get());
+            assertTrue(capturedNanos.get() > 0L);
+
+            // 3. Early close after retrieving a single row:
+            try (var rs = stmt.executeQuery(threeRowsSql)) {
+                assertTrue(rs.next());
+            }
+            assertEquals(1L, capturedSize.get());
+            assertEquals(0L, capturedNanos.get());
+
+            // 4. Empty ResultSet (single next() returning false):
+            try (var rs = stmt.executeQuery(emptySql)) {
+                assertFalse(rs.next());
+            }
+            assertEquals(0L, capturedSize.get());
+            assertEquals(0L, capturedNanos.get());
+        }
+    }
+
+    @Test
+    public void testStatementCacheClearsAbandonedBatchAndParametersAndEvictsOnCleanupFailure() throws Exception {
+        var ds = createDataSourceNotStarted();
+        ds.setStatementCacheMaxSize(10);
+        ds.setPoolInitialSize(1);
+        ds.setPoolMaxSize(1);
+        ds.start();
+
+        var insertSql = "INSERT INTO mr_cache_cleanup_test (id, label) VALUES (?, ?)";
+        try {
+            try (var conn = ds.getConnection();
+                 var stmt = conn.createStatement()) {
+                stmt.execute("DROP TABLE mr_cache_cleanup_test IF EXISTS");
+                stmt.execute("CREATE TABLE mr_cache_cleanup_test (id INT PRIMARY KEY, label VARCHAR(32))");
+            }
+
+            // 1. Abandoned batch must not execute on next borrower's prepareStatement(sql, fresh int[]):
+            PreparedStatement raw1;
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(insertSql, new int[]{1})) {
+                raw1 = ps.unwrap(PreparedStatement.class);
+                ps.setInt(1, 101);
+                ps.setString(2, "abandoned");
+                ps.addBatch();
+                // close without executeBatch()
+            }
+
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(insertSql, new int[]{1})) {
+                assertSame(raw1, ps.unwrap(PreparedStatement.class));
+                ps.setInt(1, 202);
+                ps.setString(2, "committed");
+                ps.addBatch();
+                assertArrayEquals(new int[]{1}, ps.executeBatch());
+            }
+
+            try (var conn = ds.getConnection();
+                 var stmt = conn.createStatement();
+                 var rs = stmt.executeQuery("SELECT id, label FROM mr_cache_cleanup_test ORDER BY id")) {
+                assertTrue(rs.next());
+                assertEquals(202, rs.getInt(1));
+                assertEquals("committed", rs.getString(2));
+                assertFalse(rs.next());
+            }
+
+            // 2. Unset parameters must not reuse previous borrower's bound parameter values:
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(insertSql)) {
+                ps.setInt(1, 303);
+                ps.setString(2, "secret");
+                // close without executing
+            }
+
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(insertSql)) {
+                ps.setInt(1, 404);
+                // parameter 2 intentionally left unset
+                assertThrows(SQLException.class, ps::executeUpdate);
+            }
+        } finally {
+            ds.close();
+        }
+
+        // 3. Statement must be evicted and closed if clearBatch()/clearParameters() fails during restore:
+        var props = loadProperties();
+        var failClearBatch = new AtomicBoolean(true);
+        var preparedRefs = new ArrayList<PreparedStatement>();
+
+        var spyDs = createDataSourceNotStarted();
+        spyDs.setJdbcUrl(null);
+        spyDs.setExternalDataSource(new SimpleDataSource(props.getProperty("jdbcUrl")) {
+            @Override
+            public Connection getConnection(String username, String password) throws SQLException {
+                var realConn = super.getConnection(username, password);
+                var spiedConn = mock(Connection.class, delegatesTo(realConn));
+                doAnswer(inv -> {
+                    var realPs = realConn.prepareStatement(inv.getArgument(0, String.class));
+                    var spiedPs = mock(PreparedStatement.class, delegatesTo(realPs));
+                    doAnswer(clearInv -> {
+                        if (failClearBatch.getAndSet(false)) {
+                            throw new SQLException("clearBatch failure");
+                        }
+                        realPs.clearBatch();
+                        return null;
+                    }).when(spiedPs).clearBatch();
+                    preparedRefs.add(spiedPs);
+                    return spiedPs;
+                }).when(spiedConn).prepareStatement(anyString());
+                return spiedConn;
+            }
+        });
+        spyDs.setPoolInitialSize(1);
+        spyDs.setPoolMaxSize(1);
+        spyDs.setStatementCacheMaxSize(10);
+        spyDs.start();
+        try {
+            try (var conn = spyDs.getConnection()) {
+                var ps1 = conn.prepareStatement("SELECT actor_id FROM actor WHERE actor_id = ?");
+                ps1.close();
+                assertEquals(1, preparedRefs.size());
+                assertTrue(preparedRefs.get(0).isClosed());
+
+                var ps2 = conn.prepareStatement("SELECT actor_id FROM actor WHERE actor_id = ?");
+                assertEquals(2, preparedRefs.size());
+                assertNotEquals(preparedRefs.get(0), preparedRefs.get(1));
+                ps2.close();
+                assertFalse(preparedRefs.get(1).isClosed());
+            }
+        } finally {
+            spyDs.close();
+        }
+    }
+
+    @Test
+    public void testAcquisitionTimeoutIncludesFirstFailedAttemptDuration() throws Exception {
+        var props = loadProperties();
+        var attempts = new AtomicInteger(0);
+
+        var ds = createDataSourceNotStarted();
+        ds.setJdbcUrl(null);
+        ds.setExternalDataSource(new SimpleDataSource(props.getProperty("jdbcUrl")) {
+            @Override
+            public Connection getConnection(String username, String password) throws SQLException {
+                attempts.incrementAndGet();
+                try {
+                    Thread.sleep(80);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new SQLException("simulated slow connect failure");
+            }
+        });
+        ds.setPoolInitialSize(0);
+        ds.setPoolMaxSize(1);
+        ds.setConnectionTimeoutInMs(50);
+        ds.setAcquireRetryAttempts(3);
+        ds.setAcquireRetryDelayInMs(30);
+        ds.start();
+
+        try {
+            var t0 = System.nanoTime();
+            assertThrows(SQLException.class, ds::getConnection);
+            var elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+
+            assertEquals(1, attempts.get());
+            assertTrue(elapsedMs < 150, "Expected single attempt without retry sleep, elapsedMs=" + elapsedMs);
+        } finally {
+            ds.close();
+        }
+    }
+
+    @Test
+    public void testMultipleStaleConnectionsCapExtraValidationPolls() throws Exception {
+        var props = loadProperties();
+        var started = new AtomicBoolean(false);
+        var staleValidations = new AtomicInteger(0);
+
+        var ds = createDataSourceNotStarted();
+        ds.setJdbcUrl(null);
+        ds.setExternalDataSource(new SimpleDataSource(props.getProperty("jdbcUrl")) {
+            @Override
+            public Connection getConnection(String username, String password) throws SQLException {
+                var realConn = super.getConnection(username, password);
+                if (started.get()) {
+                    return realConn;
+                }
+                var spiedConn = mock(Connection.class, delegatesTo(realConn));
+                doAnswer(inv -> {
+                    staleValidations.incrementAndGet();
+                    Thread.sleep(25);
+                    return false;
+                }).when(spiedConn).isValid(anyInt());
+                return spiedConn;
+            }
+        });
+        ds.setPoolInitialSize(5);
+        ds.setPoolMaxSize(5);
+        ds.setConnectionIdleLimitInSeconds(0);
+        ds.setReducerTimeIntervalInSeconds(0);
+        ds.start();
+        started.set(true);
+
+        try {
+            try (var conn = ds.getConnection()) {
+                assertFalse(conn.isClosed());
+                // Capped to initial poll + 1 extra poll = 2 stale validations instead of draining all 5 sequentially
+                assertEquals(2, staleValidations.get());
+            }
+        } finally {
+            ds.close();
+        }
+    }
+
+    @Test
+    public void testConnectionHoldingTimeExcludesInitHookDuration() throws Exception {
+        var closeHeldNanos = new AtomicLong(-1);
+
+        var ds = createDataSourceNotStarted();
+        ds.setPoolInitialSize(0);
+        ds.setPoolMaxSize(1);
+        ds.setPoolEnableConnectionTracking(true);
+        ds.getConnHooks().addOnInit((rawConnection, takenNanos) -> {
+            try {
+                Thread.sleep(70);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        ds.getConnHooks().addOnClose((rawConnection, takenNanos) -> closeHeldNanos.set(takenNanos));
+        ds.start();
+
+        try {
+            var conn = ds.getConnection();
+            var trackedTakenNano = ds.getTakenConnections()[0].getTakenNanoTime();
+            conn.close();
+
+            var heldMs = TimeUnit.NANOSECONDS.toMillis(closeHeldNanos.get());
+            assertTrue(trackedTakenNano > 0L);
+            assertTrue(heldMs < 50L, "Expected holding time to exclude 70ms onInit hook, heldMs=" + heldMs);
+        } finally {
+            ds.close();
+        }
+    }
+
+    @Test
+    public void testStatementCacheEvictsAndClosesStatementsWithModifiedSettings() throws SQLException {
+        var ds = createDataSourceNotStarted();
+        ds.setStatementCacheMaxSize(10);
+        ds.setPoolInitialSize(1);
+        ds.setPoolMaxSize(1);
+        ds.start();
+
+        var selectSql = "select actor_id from actor where first_name = ? order by actor_id";
+        try {
+            // 1. setMaxRows(1) evicts and physically closes statement; next borrower gets all 3 rows and clean cache entry:
+            PreparedStatement dirtyMaxRowsRaw;
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(selectSql, new int[]{1})) {
+                dirtyMaxRowsRaw = ps.unwrap(PreparedStatement.class);
+                ps.setMaxRows(1);
+                ps.setString(1, "CHRISTIAN");
+                try (var rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertFalse(rs.next());
+                }
+            }
+            assertTrue(dirtyMaxRowsRaw.isClosed());
+
+            PreparedStatement cleanCachedRaw;
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(selectSql, new int[]{1})) {
+                cleanCachedRaw = ps.unwrap(PreparedStatement.class);
+                assertNotEquals(dirtyMaxRowsRaw, cleanCachedRaw);
+                assertEquals(0, ps.getMaxRows());
+                ps.setString(1, "CHRISTIAN");
+                var rows = 0;
+                try (var rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        rows++;
+                    }
+                }
+                assertEquals(3, rows);
+            }
+            assertFalse(cleanCachedRaw.isClosed());
+
+            // Unmodified statement remains cached for subsequent borrowers:
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(selectSql, new int[]{1})) {
+                assertSame(cleanCachedRaw, ps.unwrap(PreparedStatement.class));
+            }
+
+            // 2. setQueryTimeout(7) evicts and physically closes statement; next borrower sees default queryTimeout == 0:
+            PreparedStatement dirtyTimeoutRaw;
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(selectSql, new String[]{"ACTOR_ID"})) {
+                dirtyTimeoutRaw = ps.unwrap(PreparedStatement.class);
+                ps.setQueryTimeout(7);
+                assertEquals(7, ps.getQueryTimeout());
+            }
+            assertTrue(dirtyTimeoutRaw.isClosed());
+
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(selectSql, new String[]{"ACTOR_ID"})) {
+                assertNotEquals(dirtyTimeoutRaw, ps.unwrap(PreparedStatement.class));
+                assertEquals(0, ps.getQueryTimeout());
+            }
+
+            // 3. setFetchSize / setMaxFieldSize evicts and physically closes statement:
+            PreparedStatement dirtyFetchRaw;
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(selectSql)) {
+                dirtyFetchRaw = ps.unwrap(PreparedStatement.class);
+                ps.setFetchSize(25);
+                ps.setMaxFieldSize(64);
+            }
+            assertTrue(dirtyFetchRaw.isClosed());
+
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(selectSql)) {
+                assertNotEquals(dirtyFetchRaw, ps.unwrap(PreparedStatement.class));
+                assertEquals(0, ps.getFetchSize());
+                assertEquals(0, ps.getMaxFieldSize());
+            }
+
+            // 4. closeOnCompletion() evicts and physically closes cached statement:
+            PreparedStatement dirtyCloseOnCompletionRaw;
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(selectSql)) {
+                dirtyCloseOnCompletionRaw = ps.unwrap(PreparedStatement.class);
+                ps.closeOnCompletion();
+            }
+            assertTrue(dirtyCloseOnCompletionRaw.isClosed());
+
+            try (var conn = ds.getConnection();
+                 var ps = conn.prepareStatement(selectSql)) {
+                assertNotEquals(dirtyCloseOnCompletionRaw, ps.unwrap(PreparedStatement.class));
+                assertFalse(ps.isCloseOnCompletion());
+            }
+        } finally {
+            ds.close();
         }
     }
 }

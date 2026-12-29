@@ -19,10 +19,15 @@ package org.vibur.dbcp.proxy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.vibur.dbcp.ViburConfig;
+import org.vibur.dbcp.ViburDBCPException;
 import org.vibur.dbcp.pool.ConnHolder;
 import org.vibur.dbcp.pool.PoolOperations;
 import org.vibur.dbcp.stcache.StatementHolder;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.InvocationHandler;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -35,6 +40,7 @@ import static java.lang.reflect.Proxy.newProxyInstance;
 
 /**
  * Default (Java 10–23) {@code Proxy} factory backed by {@link java.lang.reflect.Proxy}
+ * (instantiated via pre-resolved {@code static final} {@link MethodHandle} constructors)
  * and the {@code *ReflectiveDispatch} invocation handlers.
  *
  * @author Simeon Malchev
@@ -43,24 +49,54 @@ public final class Proxy {
 
     private static final Logger logger = LoggerFactory.getLogger(Proxy.class);
 
-    private static final ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
+    private static final InvocationHandler DUMMY_HANDLER = (p, m, a) -> null;
 
-    private static final Class<?>[] connectionClass = {Connection.class};
-    private static final Class<?>[] statementClass = {Statement.class};
-    private static final Class<?>[] pStatementClass = {PreparedStatement.class};
-    private static final Class<?>[] cStatementClass = {CallableStatement.class};
-    private static final Class<?>[] metadataClass = {DatabaseMetaData.class};
-    private static final Class<?>[] resultSetClass = {ResultSet.class};
+    private static final MethodHandle NEW_CONNECTION;
+    private static final MethodHandle NEW_STATEMENT;
+    private static final MethodHandle NEW_PREPARED_STATEMENT;
+    private static final MethodHandle NEW_CALLABLE_STATEMENT;
+    private static final MethodHandle NEW_DATABASE_METADATA;
+    private static final MethodHandle NEW_RESULT_SET;
 
     static {
+        var loader = Proxy.class.getClassLoader();
+        if (loader == null) {
+            loader = ClassLoader.getPlatformClassLoader();
+        }
+        var lookup = MethodHandles.publicLookup();
+        NEW_CONNECTION = proxyConstructor(lookup, loader, Connection.class, ConnectionReflectiveDispatch.class);
+        NEW_STATEMENT = proxyConstructor(lookup, loader, Statement.class, StatementReflectiveDispatch.class);
+        NEW_PREPARED_STATEMENT = proxyConstructor(lookup, loader, PreparedStatement.class, StatementReflectiveDispatch.class);
+        NEW_CALLABLE_STATEMENT = proxyConstructor(lookup, loader, CallableStatement.class, StatementReflectiveDispatch.class);
+        NEW_DATABASE_METADATA = proxyConstructor(lookup, loader, DatabaseMetaData.class, DatabaseMetaDataReflectiveDispatch.class);
+        NEW_RESULT_SET = proxyConstructor(lookup, loader, ResultSet.class, ResultSetReflectiveDispatch.class);
+        
         logger.debug("Initialized Java 10+ reflective JDBC proxy dispatch");
     }
 
     private Proxy() { }
 
+    private static MethodHandle proxyConstructor(MethodHandles.Lookup lookup, ClassLoader loader,
+                                                 Class<?> iface, Class<? extends InvocationHandler> handlerClass) {
+        try {
+            var proxyClass = newProxyInstance(loader, new Class<?>[]{iface}, DUMMY_HANDLER).getClass();
+            var ctor = proxyClass.getConstructor(InvocationHandler.class);
+            return lookup.unreflectConstructor(ctor)
+                    .asType(MethodType.methodType(iface, handlerClass));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     public static Connection newProxyConnection(ConnHolder connHolder, PoolOperations poolOperations, ViburConfig config) {
         var handler = new ConnectionReflectiveDispatch(connHolder, poolOperations, config); // connHolder is never null
-        return (Connection) newProxyInstance(classLoader, connectionClass, handler);
+        try {
+            return (Connection) NEW_CONNECTION.invokeExact(handler);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new ViburDBCPException(t);
+        }
     }
 
     public static boolean invalidate(Connection connection) {
@@ -102,7 +138,13 @@ public final class Proxy {
 
         var handler = new StatementReflectiveDispatch(
                 rawStatement, null /* turns off the statement cache */, connProxy, config, parentConnection);
-        return (Statement) newProxyInstance(classLoader, statementClass, handler);
+        try {
+            return (Statement) NEW_STATEMENT.invokeExact(handler);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new ViburDBCPException(t);
+        }
     }
 
     static PreparedStatement newProxyPreparedStatement(StatementHolder rawPStatement, Connection connProxy,
@@ -113,7 +155,13 @@ public final class Proxy {
 
         var handler = new StatementReflectiveDispatch(
                 rawPStatement, config.getStatementCache(), connProxy, config, parentConnection);
-        return (PreparedStatement) newProxyInstance(classLoader, pStatementClass, handler);
+        try {
+            return (PreparedStatement) NEW_PREPARED_STATEMENT.invokeExact(handler);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new ViburDBCPException(t);
+        }
     }
 
     static CallableStatement newProxyCallableStatement(StatementHolder rawCStatement, Connection connProxy,
@@ -124,7 +172,13 @@ public final class Proxy {
 
         var handler = new StatementReflectiveDispatch(
                 rawCStatement, config.getStatementCache(), connProxy, config, parentConnection);
-        return (CallableStatement) newProxyInstance(classLoader, cStatementClass, handler);
+        try {
+            return (CallableStatement) NEW_CALLABLE_STATEMENT.invokeExact(handler);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new ViburDBCPException(t);
+        }
     }
 
     static DatabaseMetaData newProxyDatabaseMetaData(DatabaseMetaData rawMetaData, Connection connProxy,
@@ -135,7 +189,13 @@ public final class Proxy {
 
         var handler = new DatabaseMetaDataReflectiveDispatch(
                 rawMetaData, connProxy, config, parentConnection);
-        return (DatabaseMetaData) newProxyInstance(classLoader, metadataClass, handler);
+        try {
+            return (DatabaseMetaData) NEW_DATABASE_METADATA.invokeExact(handler);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new ViburDBCPException(t);
+        }
     }
 
     static ResultSet newProxyResultSet(ResultSet rawResultSet, Statement statementProxy,
@@ -147,6 +207,12 @@ public final class Proxy {
 
         var handler = new ResultSetReflectiveDispatch(
                 rawResultSet, statementProxy, sqlQuery, sqlQueryParams, config, parentConnection);
-        return (ResultSet) newProxyInstance(classLoader, resultSetClass, handler);
+        try {
+            return (ResultSet) NEW_RESULT_SET.invokeExact(handler);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new ViburDBCPException(t);
+        }
     }
 }

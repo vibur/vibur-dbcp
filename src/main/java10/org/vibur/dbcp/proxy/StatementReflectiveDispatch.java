@@ -68,6 +68,9 @@ final class StatementReflectiveDispatch extends StatementProxyLogic
             return parentProxy();
         }
         if (methodName.startsWith("set")) {
+            if (args != null && args.length == 1) { // methods such as setMaxRows, setQueryTimeout, setFetchSize, setFetchDirection
+                markEvictOnClose();
+            }
             var result = targetInvoke(method, args);
             if (logSqlQueryParams && args != null && args.length >= 2) {
                 var params = new Object[args.length + 1];
@@ -76,6 +79,10 @@ final class StatementReflectiveDispatch extends StatementProxyLogic
                 recordSqlParam(params);
             }
             return result;
+        }
+        if (methodName == "closeOnCompletion") {
+            markEvictOnClose();
+            return targetInvoke(method, args);
         }
         if (methodName.startsWith("execute")) {
             if (args != null && args.length >= 1 && args[0] instanceof String) {

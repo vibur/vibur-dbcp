@@ -129,9 +129,11 @@ public class ConcurrentStatementCache implements StatementCache {
             if (clearWarnings) {
                 clearWarnings(rawStatement);
             }
+            rawStatement.clearParameters();
+            rawStatement.clearBatch();
             return statement.state().compareAndSet(IN_USE, AVAILABLE); // we just mark it as AVAILABLE if it was IN_USE
         } catch (SQLException e) {
-            logger.debug("Couldn't clear warnings on {}", rawStatement, e);
+            logger.debug("Couldn't reset {}", rawStatement, e);
             remove(statement);
             return false;
         }
@@ -142,6 +144,7 @@ public class ConcurrentStatementCache implements StatementCache {
         if (statement.state() == null) { // this statement is not in the cache
             return false;
         }
+        statement.state().set(EVICTED);
 
         for (var entry : statementCache.entrySet()) {
             var value = entry.getValue();

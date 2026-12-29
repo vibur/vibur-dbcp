@@ -168,7 +168,7 @@ abstract class ConnectionProxyLogic extends AbstractProxyLogic<Connection>
     }
 
     final void afterCommitOrRollback() {
-        if (rollbackAfterUse) {
+        if (rollbackAfterUse && transactionInProgress) {
             transactionInProgress = false;
         }
     }
@@ -200,7 +200,7 @@ abstract class ConnectionProxyLogic extends AbstractProxyLogic<Connection>
 
     @Override
     public final void onStatementExecution() {
-        if (rollbackAfterUse && !autoCommit) {
+        if (rollbackAfterUse && !autoCommit && !transactionInProgress) {
             transactionInProgress = true;
         }
     }

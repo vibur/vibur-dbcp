@@ -56,7 +56,6 @@ public class PoolOperations {
     private static final Pattern whitespaces = Pattern.compile("\\s");
 
     private final ViburDBCPDataSource dataSource;
-    private final long connectionTimeoutInNanos;
     private final ViburObjectFactory connectionFactory;
     private final PoolService<ConnHolder> poolService;
 
@@ -71,7 +70,6 @@ public class PoolOperations {
      */
     public PoolOperations(ViburDBCPDataSource dataSource, ViburObjectFactory connectionFactory, PoolService<ConnHolder> poolService) {
         this.dataSource = dataSource;
-        this.connectionTimeoutInNanos = MILLISECONDS.toNanos(dataSource.getConnectionTimeoutInMs());
         this.connectionFactory = connectionFactory;
         this.poolService = poolService;
         this.criticalSQLStates = new HashSet<>(Arrays.asList(
@@ -84,7 +82,9 @@ public class PoolOperations {
         var attempt = 1;
         ConnHolder connHolder = null;
         SQLException sqlException = null;
-        var startNanoTime = System.nanoTime();
+        var retryAttempts = dataSource.getAcquireRetryAttempts();
+        var initialTimeoutNanos = MILLISECONDS.toNanos(timeoutMs);
+        var startNanoTime = timeoutMs > 0 && retryAttempts > 0 ? System.nanoTime() : 0L;
 
         while (connHolder == null) {
             try {
@@ -93,11 +93,11 @@ public class PoolOperations {
             } catch (ViburDBCPException e) { // thrown only if we can retry the operation, see getConnHolder(...)
                 sqlException = chainSQLException(e.unwrapSQLException(), sqlException);
 
-                if (attempt++ > dataSource.getAcquireRetryAttempts()) { // check the max retries limit
+                if (attempt++ > retryAttempts) { // check the max retries limit
                     throw sqlException;
                 }
                 if (timeoutMs > 0) { // check the time limit if applicable
-                    timeoutMs = NANOSECONDS.toMillis(connectionTimeoutInNanos - (System.nanoTime() - startNanoTime))
+                    timeoutMs = NANOSECONDS.toMillis(initialTimeoutNanos - (System.nanoTime() - startNanoTime))
                             - dataSource.getAcquireRetryDelayInMs(); // calculates the remaining timeout
                     if (timeoutMs <= 0) {
                         throw sqlException;

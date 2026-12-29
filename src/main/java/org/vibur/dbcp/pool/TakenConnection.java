@@ -31,7 +31,7 @@ public abstract class TakenConnection {
 
     // the proxy Connection, used when poolEnableConnectionTracking is allowed
     private Connection proxyConnection = null;
-    // used when poolEnableConnectionTracking is allowed or if there are GetConnection or CloseConnection hooks registered
+    // used when poolEnableConnectionTracking is allowed or if there are CloseConnection hooks registered
     private long takenNanoTime = 0;
     // the last nano time when a method was called on the proxyConnection, used when poolEnableConnectionTracking is allowed
     private long lastAccessNanoTime = 0;

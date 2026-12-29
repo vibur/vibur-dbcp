@@ -21,6 +21,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.Objects;
 
 import static java.lang.String.format;
 
@@ -55,6 +56,7 @@ public class StatementMethod {
     private Connection connProxy; // cleared once newStatement() runs so cached keys don't retain short-lived proxies
     private final Method method; // the invoked prepareStatement(...) or prepareCall(...) method
     private final Object[] args; // the invoked method args
+    private final int hash;
 
     public StatementMethod(Connection rawConnection, StatementCreator statementCreator, Method method, Object[] args) {
         assert statementCreator != null;
@@ -65,6 +67,7 @@ public class StatementMethod {
         this.connProxy = null;
         this.method = method;
         this.args = args;
+        this.hash = computeHashCode(rawConnection, method, args);
     }
 
     public StatementMethod(Connection rawConnection, Connection connProxy, ProxyStatementCreator statementCreator,
@@ -78,6 +81,7 @@ public class StatementMethod {
         this.connProxy = connProxy;
         this.method = method;
         this.args = args;
+        this.hash = computeHashCode(rawConnection, method, args);
     }
 
     Connection rawConnection() {
@@ -85,12 +89,26 @@ public class StatementMethod {
     }
 
     PreparedStatement newStatement() throws SQLException {
-        if (statementCreator instanceof ProxyStatementCreator) {
-            var proxy = connProxy;
-            connProxy = null;
-            return ((ProxyStatementCreator) statementCreator).newStatement(proxy, method, args);
+        try {
+            if (statementCreator instanceof ProxyStatementCreator) {
+                var proxy = connProxy;
+                connProxy = null;
+                return ((ProxyStatementCreator) statementCreator).newStatement(proxy, method, args);
+            }
+            return statementCreator.newStatement(method, args);
+        } finally {
+            isolateArrayArgs();
         }
-        return statementCreator.newStatement(method, args);
+    }
+
+    private void isolateArrayArgs() {
+        if (args.length == 2) {
+            if (args[1] instanceof int[]) {
+                args[1] = ((int[]) args[1]).clone();
+            } else if (args[1] instanceof String[]) {
+                args[1] = ((String[]) args[1]).clone();
+            }
+        }
     }
 
     String sqlQuery() {
@@ -107,21 +125,35 @@ public class StatementMethod {
         }
 
         var that = (StatementMethod) o;
-        return rawConnection == that.rawConnection // comparing with == as the JDBC Connections are pooled objects
-            && method.equals(that.method)
-            && Arrays.equals(args, that.args);
+        return hash == that.hash
+            && rawConnection == that.rawConnection // comparing with == as the JDBC Connections are pooled objects
+            && (method == that.method || method.equals(that.method))
+            && argsEquals(args, that.args);
     }
 
     @Override
     public int hashCode() {
-        var result = rawConnection.hashCode();
+        return hash;
+    }
+
+    private static boolean argsEquals(Object[] a, Object[] b) {
+        if (a.length == 1 && b.length == 1 && (a[0] == null || a[0] instanceof String)) {
+            return Objects.equals(a[0], b[0]);
+        }
+        return Arrays.deepEquals(a, b);
+    }
+
+    private static int computeHashCode(Connection rawConnection, Method method, Object[] args) {
+        var result = System.identityHashCode(rawConnection);
         result = 31 * result + method.hashCode();
-        result = 31 * result + Arrays.hashCode(args);
-        return result;
+        var argsHash = args.length == 1 && (args[0] == null || args[0] instanceof String)
+                ? 31 + Objects.hashCode(args[0])
+                : Arrays.deepHashCode(args);
+        return 31 * result + argsHash;
     }
 
     @Override
     public String toString() {
-        return format("rawConnection %s, method %s, args %s", rawConnection, method, Arrays.toString(args));
+        return format("rawConnection %s, method %s, args %s", rawConnection, method, Arrays.deepToString(args));
     }
 }

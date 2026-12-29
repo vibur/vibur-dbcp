@@ -609,15 +609,27 @@ final class JdbcBytecodeDispatch {
                 }
             }
         } else if (isStatement) {
-            if (name.startsWith("set") && paramCount >= 2) {
-                emitStatementSetBody(code, tableId, primaryIfaceDesc, m, mtd, paramTypes, returnType, methodIdx);
-                return;
+            if (name.startsWith("set")) {
+                if (paramCount >= 2) {
+                    emitStatementSetBody(code, tableId, primaryIfaceDesc, m, mtd, paramTypes, returnType, methodIdx);
+                    return;
+                }
+                if (paramCount == 1) {
+                    code.aload(0);
+                    code.invokevirtual(CD_STMT_LOGIC, "markEvictOnClose", MTD_VOID);
+                }
             }
             if (name.startsWith("execute")) {
                 emitStatementExecuteBody(code, tableId, primaryIfaceDesc, m, mtd, paramTypes, returnType, methodIdx);
                 return;
             }
             switch (name) {
+                case "closeOnCompletion" -> {
+                    if (paramCount == 0) {
+                        code.aload(0);
+                        code.invokevirtual(CD_STMT_LOGIC, "markEvictOnClose", MTD_VOID);
+                    }
+                }
                 case "cancel" -> {
                     if (paramCount == 0) {
                         code.aload(0);

@@ -35,9 +35,11 @@ abstract class ResultSetProxyLogic extends ChildObjectProxyLogic<Statement, Resu
     private final String sqlQuery;
     private final List<Object[]> sqlQueryParams;
     private final Hook.ResultSetRetrieval[] executionHooks;
+    private final boolean hasExecutionHooks;
 
     private long resultSetSize = 0;
     private boolean firstResultSetRetrieved = false;
+    private boolean lastResultSetRecorded = false;
     private long firstResultSetNanoTime;
     private long lastResultSetNanoTime;
 
@@ -48,6 +50,7 @@ abstract class ResultSetProxyLogic extends ChildObjectProxyLogic<Statement, Resu
         this.sqlQuery = sqlQuery;
         this.sqlQueryParams = sqlQueryParams;
         this.executionHooks = ((InvocationHooksAccessor) config.getInvocationHooks()).onResultSetRetrieval();
+        this.hasExecutionHooks = this.executionHooks.length > 0;
     }
 
     final void processClose() throws SQLException {
@@ -55,8 +58,13 @@ abstract class ResultSetProxyLogic extends ChildObjectProxyLogic<Statement, Resu
             return;
         }
 
-        if (executionHooks.length > 0) {
-            var takenNanoTime = firstResultSetRetrieved ? lastResultSetNanoTime - firstResultSetNanoTime : 0;
+        if (hasExecutionHooks) {
+            var takenNanoTime = 0L;
+            if (lastResultSetRecorded) {
+                takenNanoTime = lastResultSetNanoTime - firstResultSetNanoTime;
+            } else if (resultSetSize > 1) {
+                takenNanoTime = System.nanoTime() - firstResultSetNanoTime;
+            }
             for (var hook : executionHooks) {
                 hook.on(sqlQuery, sqlQueryParams, resultSetSize, takenNanoTime);
             }
@@ -66,23 +74,27 @@ abstract class ResultSetProxyLogic extends ChildObjectProxyLogic<Statement, Resu
     }
 
     final boolean processNext() throws SQLException {
-        var hasHooks = executionHooks.length > 0;
-        if (hasHooks) {
-            if (!firstResultSetRetrieved) {
-                firstResultSetRetrieved = true;
-                firstResultSetNanoTime = lastResultSetNanoTime = System.nanoTime();
-            } else {
-                lastResultSetNanoTime = System.nanoTime();
-            }
-            resultSetSize++;
+        if (!hasExecutionHooks) {
+            return target.next();
         }
+
+        var isFirstCall = !firstResultSetRetrieved;
+        if (isFirstCall) {
+            firstResultSetRetrieved = true;
+            firstResultSetNanoTime = System.nanoTime();
+        }
+        resultSetSize++;
 
         var next = false;
         try {
             return next = target.next();
         } finally {
-            if (!next && hasHooks) {
+            if (!next) {
                 resultSetSize--;
+                if (!isFirstCall) {
+                    lastResultSetNanoTime = System.nanoTime();
+                    lastResultSetRecorded = true;
+                }
             }
         }
     }

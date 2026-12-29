@@ -92,7 +92,7 @@ public class ConnectionFactory implements ViburObjectFactory {
 
     private ConnHolder postCreate(Connection rawConnection, SQLException sqlException, long startNanoTime) throws ViburDBCPException {
         var onInit = connHooksAccessor.onInit();
-        var currentNanoTime = onInit.length > 0 || config.getConnectionIdleLimitInSeconds() >= 0 ? System.nanoTime() : 0;
+        var currentNanoTime = onInit.length > 0 || config.getConnectionIdleLimitInSeconds() >= 0 ? System.nanoTime() : 0L;
 
         if (onInit.length > 0) {
             try {
@@ -104,6 +104,7 @@ public class ConnectionFactory implements ViburObjectFactory {
                 quietClose(rawConnection);
                 sqlException = chainSQLException(sqlException, e);
             }
+            currentNanoTime = 0L;
         }
 
         if (sqlException != null) {
@@ -111,8 +112,9 @@ public class ConnectionFactory implements ViburObjectFactory {
         }
 
         logger.debug("Created rawConnection {}", rawConnection);
-        return prepareTracking(new ConnHolder(rawConnection, version(),
-                config.getConnectionIdleLimitInSeconds() >= 0 ? currentNanoTime : 0));
+        var idleNanoTime = config.getConnectionIdleLimitInSeconds() >= 0
+                ? (currentNanoTime != 0L ? currentNanoTime : (currentNanoTime = System.nanoTime())) : 0L;
+        return prepareTracking(new ConnHolder(rawConnection, version(), idleNanoTime), currentNanoTime);
     }
 
     @Override
@@ -121,17 +123,21 @@ public class ConnectionFactory implements ViburObjectFactory {
             return false;
         }
 
+        var currentNanoTime = 0L;
         var idleLimit = config.getConnectionIdleLimitInSeconds();
         if (idleLimit >= 0) {
-            var idleNanos = System.nanoTime() - connHolder.getRestoredNanoTime();
-            if (NANOSECONDS.toSeconds(idleNanos) >= idleLimit
-                    && !validateOrInitialize(connHolder.rawConnection(), config.getTestConnectionQuery(), config)) {
-                logger.debug("Couldn't validate rawConnection {}", connHolder.rawConnection());
-                return false;
+            currentNanoTime = System.nanoTime();
+            var idleNanos = currentNanoTime - connHolder.getRestoredNanoTime();
+            if (NANOSECONDS.toSeconds(idleNanos) >= idleLimit) {
+                if (!validateOrInitialize(connHolder.rawConnection(), config.getTestConnectionQuery(), config)) {
+                    logger.debug("Couldn't validate rawConnection {}", connHolder.rawConnection());
+                    return false;
+                }
+                currentNanoTime = 0L;
             }
         }
 
-        prepareTracking(connHolder);
+        prepareTracking(connHolder, currentNanoTime);
         return true;
     }
 
@@ -162,14 +168,14 @@ public class ConnectionFactory implements ViburObjectFactory {
         return true;
     }
 
-    private ConnHolder prepareTracking(ConnHolder connHolder) {
+    private ConnHolder prepareTracking(ConnHolder connHolder, long currentNanoTime) {
         if (config.isPoolEnableConnectionTracking()) {
-            connHolder.setTakenNanoTime(System.nanoTime());
+            connHolder.setTakenNanoTime(currentNanoTime != 0L ? currentNanoTime : System.nanoTime());
             connHolder.setThread(Thread.currentThread());
             connHolder.setLocation(new Throwable());
         }
-        else if (connHooksAccessor.onGet().length > 0 || connHooksAccessor.onClose().length > 0) {
-            connHolder.setTakenNanoTime(System.nanoTime());
+        else if (connHooksAccessor.onClose().length > 0) {
+            connHolder.setTakenNanoTime(currentNanoTime != 0L ? currentNanoTime : System.nanoTime());
         }
 
         return connHolder;

@@ -60,6 +60,7 @@ abstract class StatementProxyLogic extends ChildObjectProxyLogic<Connection, Sta
 
     private List<Object[]> sqlQueryParams = null;
     private boolean resetParams = false;
+    private boolean evictOnClose = false;
     final boolean logSqlQueryParams;
     final boolean hasExecutionHooks;
 
@@ -83,10 +84,18 @@ abstract class StatementProxyLogic extends ChildObjectProxyLogic<Connection, Sta
 
         closeAllResultSets();
 
-        if (statementCache != null && statementCache.restore(statement, config.isClearSQLWarnings())) {
-            return; // calls to close() are not passed when the statement is restored successfully in the cache
+        if (statementCache != null) {
+            if (evictOnClose) {
+                statementCache.remove(statement);
+            } else if (statementCache.restore(statement, config.isClearSQLWarnings())) {
+                return; // calls to close() are not passed when the statement is restored successfully in the cache
+            }
         }
         target.close();
+    }
+
+    final void markEvictOnClose() {
+        evictOnClose = true;
     }
 
     final void beforeCancel() {
