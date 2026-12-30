@@ -1,5 +1,25 @@
-Version 27.0 (12/12/2026) - RECOMMENDED
+Version 28.0 (30/12/2026) - RECOMMENDED
 =======================================
+* Packaged Vibur DBCP as a Multi-Release JAR: keeps Java 10 as the baseline target (using pre-resolved MethodHandle
+  proxy constructors), while on Java 24+ generates typed JDBC proxy classes at runtime via the standard
+  java.lang.classfile API, eliminating reflection, primitive boxing, and argument array allocations on JDBC calls
+  (reducing per-row proxy heap allocations to zero - a flat ~256-384 bytes per query regardless of ResultSet size,
+  down from ~48 KB on a 500-row x 5-column query with reflective proxies).
+* Replaced AtomicLong counters in QueryStatistics with LongAdder and LongAccumulator to reduce contention and fix
+  concurrent min/max update races.
+* Statement caching improvements and fixes in StatementMethod and ConcurrentStatementCache:
+  a) added precomputed identity-based hashes, a fast path for single-String SQL lookups, and deep array equality
+     with defensive cloning for prepareStatement(sql, int[]) and prepareStatement(sql, String[]) overloads;
+  b) cleared statement parameters and batches before returning statements to the cache, and evicted/closed cached
+     statements when statement-level settings (e.g., setMaxRows, setQueryTimeout, setFetchSize, closeOnCompletion)
+     are modified or when Statement.cancel() is invoked.
+* Reduced System.nanoTime() overhead and per-query allocations across ResultSet iteration, connection checkout and
+  tracking, and Statement proxy execution (VarHandle-backed closed state, lazy ExceptionCollector and ResultSet
+  tracking allocations, and preserved SQL query parameters until ResultSet.close()).
+* Adopted changes / improvements from Vibur Object Pool 28.0.
+
+Version 27.0 (12/12/2026)
+=========================
 * Fixed https://github.com/vibur/vibur-dbcp/issues/16 - closing a pooled connection could leave a transaction
   open for the next borrower or commit it when restoring auto-commit.
 * Added the rollbackAfterUse configuration option, enabled by default. Vibur tracks statement execution and writes
